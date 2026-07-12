@@ -21,8 +21,8 @@ packages:
     dependency: transitive
     description:
       path: "packages/agents"
-      ref: f2a2fa3129e1927369f7df0c53934313934586b9
-      resolved-ref: f2a2fa3129e1927369f7df0c53934313934586b9
+      ref: "0ca5dd079e42294687c23003a4795d365ca79ea7"
+      resolved-ref: "0ca5dd079e42294687c23003a4795d365ca79ea7"
       url: "https://github.com/jamiewest/agents.git"
     source: git
     version: "1.4.0"

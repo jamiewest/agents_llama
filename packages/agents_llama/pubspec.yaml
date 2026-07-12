@@ -13,7 +13,7 @@ dependencies:
   agents:
     git:
       url: https://github.com/jamiewest/agents.git
-      ref: f2a2fa3129e1927369f7df0c53934313934586b9
+      ref: 0ca5dd079e42294687c23003a4795d365ca79ea7
       path: packages/agents
   extensions: ^0.5.0
   flutter:
