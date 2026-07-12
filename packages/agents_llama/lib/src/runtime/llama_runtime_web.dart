@@ -13,7 +13,6 @@ import 'gguf_split.dart';
 import 'llama_runtime_api.dart';
 import 'stop_sequence_filter.dart';
 
-const String _wasmAssetBase = 'assets/packages/agents_llama/lib/assets/wasm';
 const int _maxWebModelBytes = 0x7fffffff;
 
 /// OPFS directory holding oversized models downloaded by this runtime.
@@ -65,7 +64,7 @@ final class WebLlamaRuntime implements LlamaRuntime {
     // reads only the 'default' key from this map; the per-thread-count paths
     // of wllama 1.x/2.x are gone.
     final instance = constructor.callAsConstructor<JSObject>(
-      <String, String>{'default': '$_wasmAssetBase/wllama.wasm'}.jsify(),
+      <String, String>{'default': llamaWasmAssetPath}.jsify(),
     );
 
     final selectedLocalPath = localPath?.trim();

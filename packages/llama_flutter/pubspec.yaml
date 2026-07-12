@@ -4,6 +4,7 @@ description: >-
   xcframework, a Pigeon platform bridge, and a Dart worker isolate.
 version: 0.1.0
 publish_to: 'none'
+repository: https://github.com/jamiewest/agents_llama
 resolution: workspace
 
 environment:

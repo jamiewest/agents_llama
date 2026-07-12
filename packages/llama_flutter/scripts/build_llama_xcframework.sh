@@ -8,11 +8,11 @@
 #
 # Pin the upstream version by setting LLAMA_REF to a tag, branch, or commit:
 #   LLAMA_REF=b6500 ./scripts/build_llama_xcframework.sh
-# Defaults to "master" — pin a real commit/tag for reproducible builds.
+# Defaults to the repository's tested revision for reproducible builds.
 
 set -euo pipefail
 
-LLAMA_REF="${LLAMA_REF:-master}"
+LLAMA_REF="${LLAMA_REF:-34558825a27f4d74dcfd7a91bfde4464baa2a30a}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(dirname "$SCRIPT_DIR")"
 DEST="$PKG_DIR/darwin/Frameworks"

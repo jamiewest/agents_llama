@@ -1,0 +1,9 @@
+name: agents_llama_workspace
+publish_to: none
+
+environment:
+  sdk: ^3.12.0
+
+workspace:
+  - packages/agents_llama
+  - packages/llama_flutter
