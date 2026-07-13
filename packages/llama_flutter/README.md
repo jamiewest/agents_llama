@@ -10,21 +10,36 @@ On-device LLM inference for **iOS** and **macOS**, backed by
   streaming never block the UI.
 - **Backend:** a vendored `llama.xcframework` (Metal-enabled).
 
-## One-time setup: build the xcframework
+## Setup: the vendored xcframework
 
-The xcframework is large and is **not** committed. Build it locally (requires
-Xcode + CMake):
+The xcframework is large and is **not** committed. It is downloaded from the
+official [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases)
+automatically during `pod install` (the podspec runs the fetch script, which
+is a no-op once the installed framework matches the pin in
+`tool/versions.env`). Manual install / options:
 
 ```sh
-./scripts/build_llama_xcframework.sh
-# Pin a specific upstream version:
-LLAMA_REF=<tag-or-commit> ./scripts/build_llama_xcframework.sh
-# Build every Apple platform (default is iOS + macOS only):
-LLAMA_ALL_PLATFORMS=1 ./scripts/build_llama_xcframework.sh
+./scripts/fetch_llama_xcframework.sh
+# Try a different upstream release (checksum verification is skipped):
+LLAMA_CPP_TAG_OVERRIDE=<tag> ./scripts/fetch_llama_xcframework.sh
+# Skip the automatic fetch during pod install (offline/lint environments):
+LLAMA_FLUTTER_SKIP_FETCH=1 pod install
 ```
 
-This writes `darwin/Frameworks/llama.xcframework` (slices: `ios-arm64`,
-`ios-arm64_x86_64-simulator`, `macos-arm64_x86_64`).
+This writes `darwin/Frameworks/llama.xcframework`. As a fallback, build from
+source with `./scripts/build_llama_xcframework.sh` (requires Xcode + CMake;
+`LLAMA_REF=<tag-or-commit>` to pin, `LLAMA_ALL_PLATFORMS=1` for every Apple
+slice).
+
+The `example/` app is a minimal harness that links the plugin; CI builds it on
+macOS so every PR exercises compile + link against the pinned framework. Run a
+real model through it with:
+
+```sh
+cd example
+flutter test integration_test/model_smoke_test.dart -d macos \
+  --dart-define=MODEL_PATH=/absolute/path/to/model.gguf
+```
 
 ## Usage
 

@@ -1,8 +1,21 @@
 #
 # Shared iOS + macOS podspec (sharedDarwinSource).
-# The vendored llama.xcframework is produced by
-# scripts/build_llama_xcframework.sh and is NOT checked into source control.
+# The vendored llama.xcframework comes from ggml-org/llama.cpp GitHub releases
+# via scripts/fetch_llama_xcframework.sh (pin: tool/versions.env) and is NOT
+# checked into source control. It is fetched below at `pod install` time so a
+# fresh checkout builds without manual steps; the fetch is a no-op once the
+# installed framework matches the pin. Set LLAMA_FLUTTER_SKIP_FETCH=1 to opt
+# out (offline/lint environments) and run the script yourself.
 #
+unless ENV['LLAMA_FLUTTER_SKIP_FETCH'] == '1'
+  fetch_script = File.expand_path('../scripts/fetch_llama_xcframework.sh', __dir__)
+  unless system('bash', fetch_script)
+    raise 'llama.xcframework fetch failed — run ' \
+          'packages/llama_flutter/scripts/fetch_llama_xcframework.sh manually ' \
+          '(or set LLAMA_FLUTTER_SKIP_FETCH=1 to skip).'
+  end
+end
+
 Pod::Spec.new do |s|
   s.name             = 'llama_flutter'
   s.version          = '0.1.0'

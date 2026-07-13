@@ -17,6 +17,19 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Check llama-ext staging ABI against pinned llama.cpp tag
+        run: tool/check_llama_ext_abi.sh
+      - name: Verify packaged WASM asset matches tool/versions.env
+        run: |
+          source tool/versions.env
+          ACTUAL="$(sha256sum packages/agents_llama/lib/assets/wasm/wllama.wasm | awk '{print $1}')"
+          if [ "$ACTUAL" != "$WLLAMA_WASM_SHA256" ]; then
+            echo "wllama.wasm sha256 mismatch:" >&2
+            echo "  manifest: $WLLAMA_WASM_SHA256" >&2
+            echo "  asset:    $ACTUAL" >&2
+            echo "Re-run tool/update_deps.sh so the asset and manifest move together." >&2
+            exit 1
+          fi
       - run: flutter pub get
       - run: flutter analyze
         working-directory: packages/agents_llama
@@ -24,8 +37,6 @@ jobs:
         working-directory: packages/agents_llama
       - run: flutter test --platform chrome test/web_runtime_smoke_test.dart
         working-directory: packages/agents_llama
-      - name: Verify packaged WASM asset
-        run: test -s packages/agents_llama/lib/assets/wasm/wllama.wasm
       - run: flutter analyze
         working-directory: packages/llama_flutter
       - name: Verify generated Pigeon bridge
@@ -33,3 +44,22 @@ jobs:
           dart run pigeon --input pigeons/messages.dart
           git diff --exit-code -- lib/src/messages.g.dart darwin/Classes/Messages.g.swift
         working-directory: packages/llama_flutter
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      # Explicit fetch before the build so a download/checksum failure is
+      # attributable; the podspec re-runs the (then no-op) fetch at pod install.
+      - name: Fetch pinned llama.xcframework
+        run: packages/llama_flutter/scripts/fetch_llama_xcframework.sh
+      - run: flutter pub get
+        working-directory: packages/llama_flutter/example
+      # Links LlamaSession.swift + LlamaExtShim.cpp against the fetched
+      # framework — the hard backstop for the staging-ABI check.
+      - run: flutter build macos --debug
+        working-directory: packages/llama_flutter/example

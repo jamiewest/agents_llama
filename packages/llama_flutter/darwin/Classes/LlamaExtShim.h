@@ -12,9 +12,9 @@
 // (multi-token-prediction) speculative-decoding path needs with C linkage;
 // LlamaExtShim.cpp declares the mangled originals and forwards to them.
 //
-// Staging means exactly that: signatures are pinned to the LLAMA_REF the
-// vendored xcframework was built from (see CLAUDE.md) and must be re-checked
-// against src/llama-ext.h whenever that pin moves.
+// Staging means exactly that: signatures are pinned to the LLAMA_CPP_TAG in
+// tool/versions.env (see CLAUDE.md § Staging ABI) and are re-checked against
+// src/llama-ext.h by tool/check_llama_ext_abi.sh whenever that pin moves.
 //
 // `ctx` is a `struct llama_context *` passed as `void *` so this header does
 // not redeclare types owned by the llama module.

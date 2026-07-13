@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 #
+# FALLBACK ONLY — the normal path is scripts/fetch_llama_xcframework.sh, which
+# installs the prebuilt xcframework from ggml-org/llama.cpp GitHub releases.
+# Use this script when you need a slice/patch upstream does not publish, or
+# when upstream stops shipping the xcframework asset.
+#
 # Builds llama.cpp as an Apple xcframework (iOS + macOS + tvOS + visionOS,
 # Metal embedded) and vendors the result into this plugin at
 # darwin/Frameworks/llama.xcframework.
@@ -8,13 +13,17 @@
 #
 # Pin the upstream version by setting LLAMA_REF to a tag, branch, or commit:
 #   LLAMA_REF=b6500 ./scripts/build_llama_xcframework.sh
-# Defaults to the repository's tested revision for reproducible builds.
+# Defaults to the LLAMA_CPP_TAG pinned in tool/versions.env.
 
 set -euo pipefail
 
-LLAMA_REF="${LLAMA_REF:-34558825a27f4d74dcfd7a91bfde4464baa2a30a}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PKG_DIR="$(dirname "$SCRIPT_DIR")"
+REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
+
+# shellcheck source=../../../tool/versions.env
+source "$REPO_ROOT/tool/versions.env"
+LLAMA_REF="${LLAMA_REF:-$LLAMA_CPP_TAG}"
 DEST="$PKG_DIR/darwin/Frameworks"
 WORK="$(mktemp -d)"
 REPO="$WORK/llama.cpp"

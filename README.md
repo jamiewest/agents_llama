@@ -24,12 +24,28 @@ the core framework.
 
 ## Apple framework
 
-The generated `llama.xcframework` is intentionally not committed. Install the
-checksummed release artifact before an Apple build:
+The `llama.xcframework` is intentionally not committed. It is fetched
+automatically at `pod install` time from the official
+[llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) and
+verified against the checksum pinned in `tool/versions.env`, so a fresh
+checkout just builds. To install it manually (or ahead of time):
 
 ```sh
 packages/llama_flutter/scripts/fetch_llama_xcframework.sh
 ```
 
-Maintainers can build it from the pinned llama.cpp source revision with
+As a fallback (e.g. upstream stops publishing the artifact), maintainers can
+build from source with
 `packages/llama_flutter/scripts/build_llama_xcframework.sh`.
+
+## Dependency updates
+
+Third-party binary pins (llama.cpp xcframework tag, wllama wasm version) live
+in a single manifest: `tool/versions.env`. A weekly GitHub Action
+(`.github/workflows/update_deps.yml`) checks upstream, bumps the pins, and
+opens a PR gated by CI (including a macOS link test and a staging-ABI check).
+Run the same bump locally with `tool/update_deps.sh`. Details: `CLAUDE.md`.
+
+Note: for the update PR to trigger CI, the repo needs a fine-grained PAT
+secret `DEPS_PR_TOKEN` (contents + pull-requests); the default `GITHUB_TOKEN`
+creates PRs that do not start workflows.

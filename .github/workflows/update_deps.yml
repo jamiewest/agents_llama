@@ -1,0 +1,41 @@
+name: Update dependencies
+
+# Weekly bump of the llama.cpp xcframework and wllama wasm pins in
+# tool/versions.env, opened as a PR for human review. See CLAUDE.md.
+#
+# NOTE: PRs created with the default GITHUB_TOKEN do not trigger `on:
+# pull_request` workflows, so without a DEPS_PR_TOKEN secret (fine-grained
+# PAT: contents + pull-requests on this repo) the update PR shows no CI.
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: 'Pin a specific llama.cpp tag (default: latest release)'
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run update script
+        env:
+          LLAMA_CPP_TAG_OVERRIDE: ${{ inputs.llama_tag }}
+        run: tool/update_deps.sh --summary /tmp/update_summary.md
+      - name: Create or update PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.DEPS_PR_TOKEN || github.token }}
+          branch: deps/auto-update
+          delete-branch: true
+          commit-message: 'deps: bump llama.cpp / wllama pins'
+          title: 'deps: update llama.cpp / wllama'
+          body-path: /tmp/update_summary.md
+          labels: dependencies
