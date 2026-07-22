@@ -22,7 +22,7 @@ jobs:
       - name: Verify packaged WASM asset matches tool/versions.env
         run: |
           source tool/versions.env
-          ACTUAL="$(sha256sum packages/agents_llama/lib/assets/wasm/wllama.wasm | awk '{print $1}')"
+          ACTUAL="$(sha256sum packages/local_llama/lib/assets/wasm/wllama.wasm | awk '{print $1}')"
           if [ "$ACTUAL" != "$WLLAMA_WASM_SHA256" ]; then
             echo "wllama.wasm sha256 mismatch:" >&2
             echo "  manifest: $WLLAMA_WASM_SHA256" >&2
@@ -32,11 +32,11 @@ jobs:
           fi
       - run: flutter pub get
       - run: flutter analyze
-        working-directory: packages/agents_llama
+        working-directory: packages/local_llama
       - run: flutter test
-        working-directory: packages/agents_llama
+        working-directory: packages/local_llama
       - run: flutter test --platform chrome test/web_runtime_smoke_test.dart
-        working-directory: packages/agents_llama
+        working-directory: packages/local_llama
       - run: flutter analyze
         working-directory: packages/agents_router
       - run: flutter test
@@ -45,10 +45,6 @@ jobs:
         working-directory: packages/agents_devui
       - run: flutter test
         working-directory: packages/agents_devui
-      - run: flutter analyze
-        working-directory: packages/llama_orchestrator
-      - run: flutter test
-        working-directory: packages/llama_orchestrator
       - run: flutter analyze
         working-directory: packages/llama_flutter
       - name: Verify generated Pigeon bridge

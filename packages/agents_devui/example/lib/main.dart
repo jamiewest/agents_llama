@@ -20,12 +20,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:agents_devui/agents_devui.dart';
-import 'package:agents_llama/agents_llama.dart';
 import 'package:agents_router/agents_router.dart';
 import 'package:extensions/ai.dart';
 import 'package:extensions/logging.dart';
 import 'package:flutter/material.dart';
-import 'package:llama_orchestrator/llama_orchestrator.dart';
+import 'package:local_llama/local_llama.dart';
 
 const _definedModelPath = String.fromEnvironment('MODEL_PATH');
 const _definedAssetsDir = String.fromEnvironment('ASSETS_DIR');
@@ -39,7 +38,7 @@ const _openAiApiKey = String.fromEnvironment(
 /// Locates this repo's `assets/` directory: ASSETS_DIR if defined,
 /// otherwise the first `assets/` folder found walking up from the running
 /// executable (works from `flutter run` and a built .app inside the
-/// repo), falling back to `~/Developer/agents_llama/assets`.
+/// repo), falling back to `~/Developer/local_agents/assets`.
 Directory? _discoverAssetsDir() {
   if (_definedAssetsDir.isNotEmpty) {
     final dir = Directory(_definedAssetsDir);
@@ -57,7 +56,7 @@ Directory? _discoverAssetsDir() {
     dir = dir.parent;
   }
   final home = Platform.environment['HOME'] ?? '.';
-  final fallback = Directory('$home/Developer/agents_llama/assets');
+  final fallback = Directory('$home/Developer/local_agents/assets');
   return fallback.existsSync() ? fallback : null;
 }
 

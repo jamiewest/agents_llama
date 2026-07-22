@@ -2,7 +2,7 @@ name: agents_devui
 description: In-app developer UI for Agents Framework agents — entity gallery, chat surface, and debug panel over an agents_router, modeled on Microsoft Agent Framework's DevUI.
 version: 0.0.1
 publish_to: none
-repository: https://github.com/jamiewest/agents_llama
+repository: https://github.com/jamiewest/local_agents
 resolution: workspace
 
 environment:

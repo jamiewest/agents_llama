@@ -1,0 +1,29 @@
+name: local_llama_example
+description: Two purpose-specific agents sharing one llama.cpp model through local_llama's orchestrator, with KV-swap and context-resize telemetry on screen.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.0
+
+dependencies:
+  agents:
+    git:
+      url: https://github.com/jamiewest/agents.git
+      ref: 0ca5dd079e42294687c23003a4795d365ca79ea7
+      path: packages/agents
+  extensions: ^0.5.0
+  flutter:
+    sdk: flutter
+  local_llama:
+    path: ../
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

@@ -1,0 +1,33 @@
+name: local_llama
+description: Local GGUF chat clients and memory-aware multi-agent orchestration for agents, backed by llama.cpp on native and wllama on web.
+version: 0.0.1
+publish_to: none
+repository: https://github.com/jamiewest/local_agents
+resolution: workspace
+
+environment:
+  sdk: ^3.12.0
+  flutter: ">=1.17.0"
+
+dependencies:
+  agents:
+    git:
+      url: https://github.com/jamiewest/agents.git
+      ref: 0ca5dd079e42294687c23003a4795d365ca79ea7
+      path: packages/agents
+  extensions: ^0.5.0
+  ffi: ^2.1.0
+  flutter:
+    sdk: flutter
+  llama_flutter:
+    path: ../llama_flutter
+  web: ^1.1.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  assets:
+    - lib/assets/wasm/

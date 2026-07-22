@@ -2,7 +2,7 @@ name: agents_router
 description: Higher-level agent orchestration that routes across local llama.cpp, remote API, and A2A backends by capability, cost, locality, and availability.
 version: 0.0.1
 publish_to: none
-repository: https://github.com/jamiewest/agents_llama
+repository: https://github.com/jamiewest/local_agents
 resolution: workspace
 
 environment:
@@ -17,8 +17,8 @@ dependencies:
       ref: 0ca5dd079e42294687c23003a4795d365ca79ea7
       path: packages/agents
   extensions: ^0.5.0
-  llama_orchestrator:
-    path: ../llama_orchestrator
+  local_llama:
+    path: ../local_llama
 
 dev_dependencies:
   flutter_lints: ^6.0.0

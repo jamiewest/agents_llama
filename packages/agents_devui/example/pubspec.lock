@@ -25,13 +25,6 @@ packages:
       relative: true
     source: path
     version: "0.0.1"
-  agents_llama:
-    dependency: "direct main"
-    description:
-      path: "../../agents_llama"
-      relative: true
-    source: path
-    version: "0.0.1"
   agents_router:
     dependency: "direct main"
     description:
@@ -365,10 +358,10 @@ packages:
       relative: true
     source: path
     version: "0.1.0"
-  llama_orchestrator:
+  local_llama:
     dependency: "direct main"
     description:
-      path: "../../llama_orchestrator"
+      path: "../../local_llama"
       relative: true
     source: path
     version: "0.0.1"

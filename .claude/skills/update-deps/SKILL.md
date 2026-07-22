@@ -17,7 +17,7 @@ tool/update_deps.sh [--llama-only|--wllama-only] [--install] [--summary out.md]
 
 The script takes the latest llama.cpp release tag and wllama npm version,
 downloads the artifacts, sanity-checks them, rewrites `tool/versions.env`, and
-(for wllama) replaces `packages/agents_llama/lib/assets/wasm/wllama.wasm` —
+(for wllama) replaces `packages/local_llama/lib/assets/wasm/wllama.wasm` —
 the wasm is committed so consumers get a working web runtime from `pub get`
 alone. If the wasm moves inside the npm tarball, the script self-heals
 `WLLAMA_WASM_NPM_PATH` when the new location is unambiguous.

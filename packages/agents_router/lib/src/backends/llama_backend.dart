@@ -4,7 +4,7 @@ library;
 import 'package:agents/agents.dart';
 import 'package:extensions/ai.dart';
 import 'package:extensions/logging.dart';
-import 'package:llama_orchestrator/llama_orchestrator.dart';
+import 'package:local_llama/local_llama.dart';
 
 import '../agent_spec.dart';
 import '../backend.dart';

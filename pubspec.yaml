@@ -1,12 +1,11 @@
-name: agents_llama_workspace
+name: local_agents_workspace
 publish_to: none
 
 environment:
   sdk: ^3.12.0
 
 workspace:
-  - packages/agents_llama
   - packages/agents_devui
   - packages/agents_router
   - packages/llama_flutter
-  - packages/llama_orchestrator
+  - packages/local_llama

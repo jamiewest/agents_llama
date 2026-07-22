@@ -4,7 +4,7 @@
 # upstream releases:
 #   - llama.cpp Apple xcframework (ggml-org/llama.cpp GitHub releases)
 #   - wllama wasm (@wllama/wllama on npm; the wasm is committed as a Flutter
-#     asset, so a bump also rewrites packages/agents_llama/lib/assets/wasm/)
+#     asset, so a bump also rewrites packages/local_llama/lib/assets/wasm/)
 #
 # Run locally or from .github/workflows/update_deps.yml — same behavior.
 # Whether anything changed is left to `git diff`; the script exits nonzero
@@ -21,7 +21,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MANIFEST="$REPO_ROOT/tool/versions.env"
-WASM_ASSET="$REPO_ROOT/packages/agents_llama/lib/assets/wasm/wllama.wasm"
+WASM_ASSET="$REPO_ROOT/packages/local_llama/lib/assets/wasm/wllama.wasm"
 
 DO_LLAMA=1
 DO_WLLAMA=1
