@@ -2,6 +2,7 @@
 library;
 
 import 'package:extensions/ai.dart';
+import 'package:extensions/logging.dart';
 
 import '../../diagnostics/prompt_inspector.dart';
 import '../../models/model_spec.dart';
@@ -33,12 +34,15 @@ ChatClient createLlamaChatClient({
   ChatFormat? Function()? formatResolver,
   bool Function()? isThinkingEnabled,
   PromptInspector? inspector,
+  LoggerFactory? loggerFactory,
 }) => LlamaChatClient(
   sessionProvider: sessionProvider,
   format: spec.format,
   formatResolver: formatResolver,
   contextSize: contextSizeOverride ?? spec.contextSize,
   sampling: samplingOverride ?? spec.sampling,
+  imageTiling: spec.imageTiling,
   inspector: inspector,
   isThinkingEnabled: isThinkingEnabled,
+  loggerFactory: loggerFactory,
 );

@@ -1,10 +1,17 @@
 /// Filters a text stream so generation stops at the first stop sequence.
 final class StopSequenceFilter {
   /// Creates a filter for [stopSequences].
-  const StopSequenceFilter(this.stopSequences);
+  ///
+  /// [onStop] is invoked once when a stop sequence match terminates the
+  /// stream, letting the caller distinguish a stop-terminated run from one
+  /// that ended naturally (e.g. to abort the underlying generation).
+  const StopSequenceFilter(this.stopSequences, {this.onStop});
 
   /// Stop markers that must be stripped from output.
   final List<String> stopSequences;
+
+  /// Invoked when a stop sequence match ends the stream.
+  final void Function()? onStop;
 
   /// Applies this filter to [tokens].
   Stream<String> bind(Stream<String> tokens) async* {
@@ -22,6 +29,7 @@ final class StopSequenceFilter {
       buffer += token;
       final stopAt = _firstStop(buffer, stops);
       if (stopAt != null) {
+        onStop?.call();
         final emit = buffer.substring(0, stopAt);
         if (emit.isNotEmpty) yield emit;
         return;

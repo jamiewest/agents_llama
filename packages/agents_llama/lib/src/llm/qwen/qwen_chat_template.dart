@@ -43,9 +43,15 @@ class QwenChatTemplate {
   static const List<String> stopSequences = <String>[imEnd];
 
   /// Renders [messages] (with optional [tools]) into a Qwen prompt.
+  ///
+  /// Qwen3 thinks by default; [enableThinking] false pre-fills the
+  /// generation prompt with an empty `<think></think>` block — exactly what
+  /// the upstream template's `enable_thinking=false` emits — so the model
+  /// skips the reasoning pass instead of burning decode tokens on it.
   RenderedPrompt render(
     Iterable<ChatMessage> messages, {
     Iterable<AIFunctionDeclaration> tools = const <AIFunctionDeclaration>[],
+    bool enableThinking = true,
     bool addGenerationPrompt = true,
   }) {
     final all = messages.toList();
@@ -107,6 +113,9 @@ class QwenChatTemplate {
       out
         ..write(imStart)
         ..write('assistant\n');
+      if (!enableThinking) {
+        out.write('$thinkOpen\n\n$thinkClose\n\n');
+      }
     }
 
     return RenderedPrompt(

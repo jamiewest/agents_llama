@@ -39,6 +39,14 @@ void main() {
 
     expect(output.toString(), isNotEmpty);
     expect(stats, isNotNull);
+    expect(stats!.promptTokenCount, greaterThan(0));
+    expect(stats!.generatedTokenCount, greaterThan(0));
+    expect(stats!.prefillDuration, greaterThan(Duration.zero));
+    expect(stats!.decodeDuration, greaterThan(Duration.zero));
+    expect(
+      stats!.finishReason,
+      anyOf(LlamaFinishReason.maxTokens, LlamaFinishReason.eogToken),
+    );
 
     await session.dispose();
     await llama.shutdown();

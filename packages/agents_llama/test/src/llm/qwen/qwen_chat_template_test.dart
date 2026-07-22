@@ -54,6 +54,24 @@ void main() {
         '<tool_response>\n2\n</tool_response><|im_end|>\n',
       );
     });
+
+    test('thinking disabled pre-fills an empty <think> block', () {
+      // Qwen3 thinks by default; the empty block is how the upstream
+      // template's enable_thinking=false switches it off.
+      final prompt = template.render([
+        ChatMessage.fromText(ChatRole.user, 'Hi'),
+      ], enableThinking: false);
+
+      expect(prompt.text, endsWith('assistant\n<think>\n\n</think>\n\n'));
+    });
+
+    test('thinking enabled leaves the generation prompt open', () {
+      final prompt = template.render([
+        ChatMessage.fromText(ChatRole.user, 'Hi'),
+      ]);
+
+      expect(prompt.text, endsWith('assistant\n'));
+    });
   });
 
   group('QwenChatFormat (thinking + tools)', () {

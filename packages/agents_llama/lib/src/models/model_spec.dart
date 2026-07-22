@@ -3,6 +3,7 @@
 library;
 
 import '../llm/chat_format.dart';
+import '../llm/image_tiling.dart';
 
 /// A model's preferred sampling parameters, used when the per-request
 /// `ChatOptions` doesn't override them.
@@ -43,8 +44,11 @@ class ModelSpec {
     required this.displayName,
     required this.modelUrl,
     this.mmprojUrl,
+    this.imageTokenBudget,
+    this.imageTiling,
     this.draftUrl,
     required this.contextSize,
+    this.maxSequences = 1,
     this.gpuLayers = 999,
     this.draftGpuLayers = 999,
     this.maxDraftTokens = 3,
@@ -68,12 +72,41 @@ class ModelSpec {
   /// for a text-only model.
   final Uri? mmprojUrl;
 
+  /// Vision-encoder token budget per image, or null for the model's
+  /// metadata default.
+  ///
+  /// Only meaningful with [mmprojUrl], for vision models with dynamic
+  /// resolution. Gemma supports 70, 140, 280, 560, or 1120: 70–140 suits
+  /// classification/captioning, 280–560 charts and UI, 1120 OCR and small
+  /// text. Higher budgets cost proportionally more prefill time per image.
+  /// Native (mtmd) only — the web runtime has no equivalent knob and
+  /// ignores it.
+  final int? imageTokenBudget;
+
+  /// How to split attached images into overlapping crops before prompt
+  /// rendering, or null to pass images through whole.
+  ///
+  /// Tiling multiplies the effective resolution the vision encoder sees —
+  /// each crop gets its own [imageTokenBudget] — at the cost of one
+  /// prefill per crop. Pair with a high budget for dense-document OCR.
+  final ImageTiling? imageTiling;
+
   /// The speculative-decoding drafter pairing with [modelUrl], or null to
   /// decode single-model.
   final Uri? draftUrl;
 
   /// Context window the engine allocates at load time.
+  ///
+  /// With [maxSequences] > 1 this is the TOTAL KV budget; each sequence
+  /// gets `contextSize / maxSequences` positions.
   final int contextSize;
+
+  /// Number of independent KV-cache sequences the engine allocates
+  /// (llama.cpp `n_seq_max`). Engines without sequence support ignore it.
+  ///
+  /// Defaults to 1 (the classic single-conversation session). Speculative
+  /// decoding is unavailable when > 1.
+  final int maxSequences;
 
   /// GPU offload hint (llama.cpp layer count; 999 = everything on Metal).
   /// Engines that don't split layers ignore it.
@@ -115,6 +148,50 @@ class ModelSpec {
   /// decode tokens before any user-visible output for little quality gain. The
   /// flag is a no-op for formats whose `ChatFormat.supportsThinking` is false.
   final bool enableThinking;
+
+  /// Returns a copy with the given fields replaced.
+  ///
+  /// Nullable fields ([mmprojUrl], [imageTokenBudget], [imageTiling],
+  /// [draftUrl]) keep their current value; a copy cannot clear them. Exists mainly so an orchestrator can
+  /// derive a spec with a memory-budgeted [contextSize] from a registry
+  /// spec without hand-copying every field.
+  ModelSpec copyWith({
+    String? id,
+    String? displayName,
+    Uri? modelUrl,
+    Uri? mmprojUrl,
+    int? imageTokenBudget,
+    ImageTiling? imageTiling,
+    Uri? draftUrl,
+    int? contextSize,
+    int? maxSequences,
+    int? gpuLayers,
+    int? draftGpuLayers,
+    int? maxDraftTokens,
+    ChatFormat? format,
+    SamplingDefaults? sampling,
+    String? engineId,
+    bool? filterTools,
+    bool? enableThinking,
+  }) => ModelSpec(
+    id: id ?? this.id,
+    displayName: displayName ?? this.displayName,
+    modelUrl: modelUrl ?? this.modelUrl,
+    mmprojUrl: mmprojUrl ?? this.mmprojUrl,
+    imageTokenBudget: imageTokenBudget ?? this.imageTokenBudget,
+    imageTiling: imageTiling ?? this.imageTiling,
+    draftUrl: draftUrl ?? this.draftUrl,
+    contextSize: contextSize ?? this.contextSize,
+    maxSequences: maxSequences ?? this.maxSequences,
+    gpuLayers: gpuLayers ?? this.gpuLayers,
+    draftGpuLayers: draftGpuLayers ?? this.draftGpuLayers,
+    maxDraftTokens: maxDraftTokens ?? this.maxDraftTokens,
+    format: format ?? this.format,
+    sampling: sampling ?? this.sampling,
+    engineId: engineId ?? this.engineId,
+    filterTools: filterTools ?? this.filterTools,
+    enableThinking: enableThinking ?? this.enableThinking,
+  );
 
   /// Which inference engine runs this spec. Today only `'llama'` exists.
   ///

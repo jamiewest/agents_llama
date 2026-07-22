@@ -22,32 +22,29 @@ void main() {
       ],
     );
 
-    test(
-      'a completed tool round with prose closes the turn and appends the '
-      'generation prompt',
-      () {
-        // Regression: the model emitted plan text alongside its tool call.
-        // The prompt used to end at `<turn|>` with no `<|turn>model` header,
-        // so the model invented its own turn/channel markup, which leaked
-        // into user-visible text.
-        final prompt = template.render([
-          ChatMessage.fromText(ChatRole.user, 'Weather in Paris?'),
-          ChatMessage(
-            role: ChatRole.assistant,
-            contents: [call, TextContent('I will check the weather.')],
-          ),
-          result,
-        ]);
+    test('a completed tool round with prose closes the turn and appends the '
+        'generation prompt', () {
+      // Regression: the model emitted plan text alongside its tool call.
+      // The prompt used to end at `<turn|>` with no `<|turn>model` header,
+      // so the model invented its own turn/channel markup, which leaked
+      // into user-visible text.
+      final prompt = template.render([
+        ChatMessage.fromText(ChatRole.user, 'Weather in Paris?'),
+        ChatMessage(
+          role: ChatRole.assistant,
+          contents: [call, TextContent('I will check the weather.')],
+        ),
+        result,
+      ]);
 
-        expect(
-          prompt.text,
-          endsWith(
-            '<tool_response|>I will check the weather.<turn|>\n'
-            '<|turn>model\n',
-          ),
-        );
-      },
-    );
+      expect(
+        prompt.text,
+        endsWith(
+          '<tool_response|>I will check the weather.<turn|>\n'
+          '<|turn>model\n',
+        ),
+      );
+    });
 
     test('a completed tool round without prose stays mid-turn', () {
       final prompt = template.render([

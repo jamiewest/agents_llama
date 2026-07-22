@@ -24,7 +24,8 @@ class QwenChatFormat implements ChatFormat {
     Iterable<ChatMessage> messages, {
     Iterable<AIFunctionDeclaration> tools = const <AIFunctionDeclaration>[],
     bool enableThinking = false,
-  }) => _template.render(messages, tools: tools);
+  }) =>
+      _template.render(messages, tools: tools, enableThinking: enableThinking);
 
   @override
   Stream<ChatResponseUpdate> decode(Stream<String> tokens) =>

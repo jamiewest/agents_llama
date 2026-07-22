@@ -7,12 +7,14 @@ import 'dart:typed_data';
 import 'package:agents/agents.dart'
     show AgentRequestMessageSourceType, ChatMessageExtensions;
 import 'package:extensions/ai.dart';
+import 'package:extensions/logging.dart';
 import 'package:extensions/system.dart';
 
 import '../../diagnostics/prompt_inspector.dart';
 import '../../models/model_spec.dart';
 import '../../runtime/llama_runtime_api.dart';
 import '../chat_format.dart';
+import '../image_tiling.dart';
 
 /// Resolves the loaded [LlamaSession] this client generates against.
 ///
@@ -180,9 +182,15 @@ class LlamaChatClient extends ChatClient {
     required this.contextSize,
     this.formatResolver,
     this.sampling = const SamplingDefaults(),
+    this.imageTiling,
     this.inspector,
     this.isThinkingEnabled,
-  });
+    LoggerFactory? loggerFactory,
+  }) : _logger = (loggerFactory ?? NullLoggerFactory.instance).createLogger(
+         'LlamaChatClient',
+       );
+
+  final Logger _logger;
 
   /// Resolves the ready session; the caller owns its lifecycle.
   final SessionProvider sessionProvider;
@@ -205,6 +213,12 @@ class LlamaChatClient extends ChatClient {
   /// Generation defaults used when the per-request [ChatOptions] doesn't
   /// override them.
   final SamplingDefaults sampling;
+
+  /// When set, each attached image is split into overlapping crops before
+  /// prompt rendering (see [ImageTiling]), boosting vision fidelity for
+  /// OCR and dense documents at the cost of one prefill per crop. Null
+  /// passes images through whole.
+  final ImageTiling? imageTiling;
 
   /// Optional sink that records each rendered prompt and its resolved sampling
   /// config so the UI can show exactly what was sent to the model.
@@ -231,7 +245,15 @@ class LlamaChatClient extends ChatClient {
         .whereType<AIFunctionDeclaration>();
     final thinking =
         (isThinkingEnabled?.call() ?? false) && activeFormat.supportsThinking;
-    final prepared = messagesWithInstructions(messages, options?.instructions);
+    // Tiling happens before rendering so each crop gets its own media
+    // marker, and before chatTurnsFromMessages so the message-level (web)
+    // path sees the same crops. Deterministic per image, so re-tiling the
+    // history each turn leaves the rendered prefix stable for KV reuse.
+    var prepared = messagesWithInstructions(messages, options?.instructions);
+    final tiling = imageTiling;
+    if (tiling != null) {
+      prepared = await tiledMessages(prepared, tiling);
+    }
     final prompt = activeFormat.render(
       prepared,
       tools: tools,
@@ -271,6 +293,14 @@ class LlamaChatClient extends ChatClient {
       ),
     );
 
+    if (cancellationToken?.isCancellationRequested ?? false) return;
+
+    _logger.logDebug(
+      'Generating with ${activeFormat.runtimeType}: '
+      '${prompt.text.length} prompt chars, ${prompt.media.length} media, '
+      '${tools.length} tools, maxTokens: $maxTokens, thinking: $thinking.',
+    );
+
     LlamaGenerationStats? stats;
     var tokens = session.generate(
       prompt.text,
@@ -284,27 +314,52 @@ class LlamaChatClient extends ChatClient {
       turns: prompt.media.isEmpty ? null : chatTurnsFromMessages(prepared),
       onStats: (reported) => stats = reported,
     );
+    // Cancellation is forwarded to the engine (which stops decoding within a
+    // step and ends the stream) rather than only filtered here: takeWhile
+    // alone would leave the engine generating until its next token arrived.
+    CancellationTokenRegistration? cancelRegistration;
     if (cancellationToken != null) {
+      cancelRegistration = cancellationToken.register(
+        (_) => unawaited(session.cancel()),
+      );
       tokens = tokens.takeWhile(
         (_) => !cancellationToken.isCancellationRequested,
       );
     }
 
-    yield* activeFormat.decode(tokens);
+    try {
+      yield* activeFormat.decode(tokens);
+    } finally {
+      cancelRegistration?.dispose();
+    }
 
     // The runtime reports token accounting on the done event, after the
     // token stream has drained; surface it the way cloud clients do, as a
     // trailing usage-only update.
     final reported = stats;
     if (reported != null) {
+      _logger.logDebug(
+        'Generation finished: ${reported.promptTokenCount} in '
+        '(${reported.cachedTokenCount} cached), '
+        '${reported.generatedTokenCount} out, '
+        '${reported.finishReason?.name ?? 'unknown'}.',
+      );
+      final extraCounts = <String, int>{
+        'prefillMicroseconds': ?reported.prefillDuration?.inMicroseconds,
+        'decodeMicroseconds': ?reported.decodeDuration?.inMicroseconds,
+        'draftedTokenCount': ?reported.draftedTokenCount,
+        'acceptedTokenCount': ?reported.acceptedTokenCount,
+      };
       yield ChatResponseUpdate(
         role: ChatRole.assistant,
+        finishReason: _chatFinishReason(reported.finishReason),
         usage: UsageDetails(
           inputTokenCount: reported.promptTokenCount,
           outputTokenCount: reported.generatedTokenCount,
           totalTokenCount:
               reported.promptTokenCount + reported.generatedTokenCount,
           cachedInputTokenCount: reported.cachedTokenCount,
+          additionalCounts: extraCounts.isEmpty ? null : extraCounts,
         ),
       );
     }
@@ -319,12 +374,14 @@ class LlamaChatClient extends ChatClient {
     final text = StringBuffer();
     final extras = <AIContent>[];
     UsageDetails? usage;
+    ChatFinishReason? finishReason;
     await for (final update in getStreamingResponse(
       messages: messages,
       options: options,
       cancellationToken: cancellationToken,
     )) {
       if (update.usage != null) usage = update.usage;
+      if (update.finishReason != null) finishReason = update.finishReason;
       for (final content in update.contents) {
         if (content is TextContent) {
           text.write(content.text);
@@ -343,6 +400,7 @@ class LlamaChatClient extends ChatClient {
           ],
         ),
       ],
+      finishReason: finishReason,
       usage: usage,
     );
   }
@@ -352,3 +410,18 @@ class LlamaChatClient extends ChatClient {
     // The session is owned by the hosted service that loaded it, not here.
   }
 }
+
+/// Maps the engine's finish reason onto the M.E.AI [ChatFinishReason]
+/// vocabulary: natural ends (EOG token, stop sequence) become
+/// [ChatFinishReason.stop] and truncation (max tokens, full context) becomes
+/// [ChatFinishReason.length]. Cancellation and engine aborts have no standard
+/// value and stay null, matching how a response cut off mid-stream reports no
+/// finish reason.
+ChatFinishReason? _chatFinishReason(LlamaFinishReason? reason) =>
+    switch (reason) {
+      LlamaFinishReason.eogToken ||
+      LlamaFinishReason.stopSequence => ChatFinishReason.stop,
+      LlamaFinishReason.maxTokens ||
+      LlamaFinishReason.contextFull => ChatFinishReason.length,
+      LlamaFinishReason.cancelled || LlamaFinishReason.aborted || null => null,
+    };

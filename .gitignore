@@ -11,3 +11,10 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Local model files (multi-GB GGUFs) — never commit
+/assets/
+
+# Claude Code machine-local state (skills/ stays tracked)
+.claude/settings.local.json
+.claude/scheduled_tasks.lock

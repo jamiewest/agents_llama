@@ -22,6 +22,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'gguf_reader.dart';
+
 /// Upstream-recommended split size (512 MiB), small enough to avoid
 /// wasm out-of-memory spikes while staging a file.
 const int ggufSplitDefaultMaxBytes = 512 * 1024 * 1024;
@@ -95,7 +97,7 @@ GgufSplitPlanResult planGgufSplit({
   final _ParsedGguf parsed;
   try {
     parsed = _ParsedGguf.parse(headerPrefix);
-  } on _Truncated {
+  } on GgufTruncated {
     return headerPrefix.length >= totalBytes
         ? const GgufSplitUnsupported('The GGUF header is corrupt.')
         : const GgufSplitNeedsLargerPrefix();
@@ -201,7 +203,7 @@ Uint8List _buildSplitHeader({
       : <_ByteRange>[?parsed.alignmentKvRange];
 
   final fixed = ByteData(24)
-    ..setUint32(0, _magic, Endian.little)
+    ..setUint32(0, ggufMagic, Endian.little)
     ..setUint32(4, parsed.version, Endian.little)
     ..setUint64(8, partTensors.length, Endian.little)
     ..setUint64(16, kvRanges.length + 3, Endian.little);
@@ -238,12 +240,12 @@ Uint8List _kvBytes(Uint8List source, List<_ByteRange> ranges) {
 
 Uint8List _uint16Kv(String key, int value) {
   final data = ByteData(2)..setUint16(0, value, Endian.little);
-  return _kv(key, _typeUint16, data);
+  return _kv(key, ggufTypeUint16, data);
 }
 
 Uint8List _int32Kv(String key, int value) {
   final data = ByteData(4)..setInt32(0, value, Endian.little);
-  return _kv(key, _typeInt32, data);
+  return _kv(key, ggufTypeInt32, data);
 }
 
 Uint8List _kv(String key, int type, ByteData value) {
@@ -261,7 +263,6 @@ Uint8List _kv(String key, int type, ByteData value) {
   return bytes;
 }
 
-const int _magic = 0x46554747; // 'GGUF' little-endian.
 const int _defaultAlignment = 32;
 
 final class _ByteRange {
@@ -308,11 +309,11 @@ final class _ParsedGguf {
   final int alignment;
   final int headerEnd;
 
-  /// Throws [_Truncated] when [bytes] ends mid-header and
+  /// Throws [GgufTruncated] when [bytes] ends mid-header and
   /// [FormatException] when the content is not a supported GGUF.
   static _ParsedGguf parse(Uint8List bytes) {
-    final reader = _GgufReader(bytes);
-    if (reader.uint32() != _magic) {
+    final reader = GgufReader(bytes);
+    if (reader.uint32() != ggufMagic) {
       throw const FormatException('The file is not a GGUF model.');
     }
     final version = reader.uint32();
@@ -379,118 +380,3 @@ final class _ParsedGguf {
     );
   }
 }
-
-/// Signals that the buffer ended before the value being read.
-final class _Truncated implements Exception {
-  const _Truncated();
-}
-
-/// A little-endian cursor over a GGUF header prefix.
-final class _GgufReader {
-  _GgufReader(Uint8List bytes)
-    : _data = ByteData.sublistView(bytes),
-      _length = bytes.length;
-
-  final ByteData _data;
-  final int _length;
-
-  int offset = 0;
-
-  int uint32() {
-    _ensure(4);
-    final value = _data.getUint32(offset, Endian.little);
-    offset += 4;
-    return value;
-  }
-
-  int uint64() {
-    _ensure(8);
-    final value = _data.getUint64(offset, Endian.little);
-    offset += 8;
-    return value;
-  }
-
-  String string() {
-    final length = uint64();
-    _ensure(length);
-    final value = utf8.decode(
-      Uint8List.sublistView(_data, offset, offset + length),
-      allowMalformed: true,
-    );
-    offset += length;
-    return value;
-  }
-
-  /// Reads an integer-typed value, or skips and returns null.
-  int? numericValueOrSkip(int type) {
-    switch (type) {
-      case _typeUint8 || _typeInt8:
-        _ensure(1);
-        final value = _data.getUint8(offset);
-        offset += 1;
-        return value;
-      case _typeUint16 || _typeInt16:
-        _ensure(2);
-        final value = _data.getUint16(offset, Endian.little);
-        offset += 2;
-        return value;
-      case _typeUint32 || _typeInt32:
-        return uint32();
-      case _typeUint64 || _typeInt64:
-        return uint64();
-      default:
-        skipValue(type);
-        return null;
-    }
-  }
-
-  void skipValue(int type) {
-    switch (type) {
-      case _typeUint8 || _typeInt8 || _typeBool:
-        _skip(1);
-      case _typeUint16 || _typeInt16:
-        _skip(2);
-      case _typeUint32 || _typeInt32 || _typeFloat32:
-        _skip(4);
-      case _typeUint64 || _typeInt64 || _typeFloat64:
-        _skip(8);
-      case _typeString:
-        _skip(uint64());
-      case _typeArray:
-        final elementType = uint32();
-        final count = uint64();
-        for (var i = 0; i < count; i++) {
-          skipValue(elementType);
-        }
-      default:
-        throw const FormatException(
-          'The GGUF header contains an unknown value type.',
-        );
-    }
-  }
-
-  void _skip(int count) {
-    _ensure(count);
-    offset += count;
-  }
-
-  void _ensure(int count) {
-    if (count < 0 || offset + count > _length) {
-      throw const _Truncated();
-    }
-  }
-}
-
-const int _typeUint8 = 0;
-const int _typeInt8 = 1;
-const int _typeUint16 = 2;
-const int _typeInt16 = 3;
-const int _typeUint32 = 4;
-const int _typeInt32 = 5;
-const int _typeFloat32 = 6;
-const int _typeBool = 7;
-const int _typeString = 8;
-const int _typeArray = 9;
-const int _typeUint64 = 10;
-const int _typeInt64 = 11;
-const int _typeFloat64 = 12;

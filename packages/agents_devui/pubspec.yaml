@@ -1,0 +1,28 @@
+name: agents_devui
+description: In-app developer UI for Agents Framework agents — entity gallery, chat surface, and debug panel over an agents_router, modeled on Microsoft Agent Framework's DevUI.
+version: 0.0.1
+publish_to: none
+repository: https://github.com/jamiewest/agents_llama
+resolution: workspace
+
+environment:
+  sdk: ^3.12.0
+  flutter: ">=1.17.0"
+
+dependencies:
+  agents:
+    git:
+      url: https://github.com/jamiewest/agents.git
+      ref: 0ca5dd079e42294687c23003a4795d365ca79ea7
+      path: packages/agents
+  agents_router:
+    path: ../agents_router
+  extensions: ^0.5.0
+  flutter:
+    sdk: flutter
+  go_router: ^17.3.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter

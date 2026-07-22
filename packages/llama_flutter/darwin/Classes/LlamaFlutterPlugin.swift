@@ -98,11 +98,7 @@ public final class LlamaFlutterPlugin: NSObject, FlutterPlugin, LlamaHostApi {
         },
         onDone: { [weak self] stats in
           self?.streamHandler.send(
-            TokenEvent(
-              sessionId: sessionId, done: true,
-              promptTokenCount: Int64(stats.promptTokenCount),
-              cachedTokenCount: Int64(stats.cachedTokenCount),
-              generatedTokenCount: Int64(stats.generatedTokenCount)))
+            TokenEvent(sessionId: sessionId, done: true, stats: stats))
         },
         onError: { [weak self] message in
           self?.streamHandler.send(
@@ -115,21 +111,126 @@ public final class LlamaFlutterPlugin: NSObject, FlutterPlugin, LlamaHostApi {
   }
 
   func saveSessionState(
-    sessionId: Int64, path: String,
+    sessionId: Int64, path: String, sequenceId: Int64?,
     completion: @escaping (Result<Int64, Error>) -> Void
   ) {
+    let seq = llama_seq_id(truncatingIfNeeded: sequenceId ?? 0)
     stateOp(sessionId: sessionId, completion: completion) { session, finish in
-      session.saveState(toPath: path, completion: finish)
+      session.saveState(toPath: path, sequenceId: seq, completion: finish)
     }
   }
 
   func loadSessionState(
-    sessionId: Int64, path: String,
+    sessionId: Int64, path: String, sequenceId: Int64?,
+    completion: @escaping (Result<Int64, Error>) -> Void
+  ) {
+    let seq = llama_seq_id(truncatingIfNeeded: sequenceId ?? 0)
+    stateOp(sessionId: sessionId, completion: completion) { session, finish in
+      session.loadState(fromPath: path, sequenceId: seq, completion: finish)
+    }
+  }
+
+  func getSessionStateSize(
+    sessionId: Int64, sequenceId: Int64?,
+    completion: @escaping (Result<Int64, Error>) -> Void
+  ) {
+    let seq = llama_seq_id(truncatingIfNeeded: sequenceId ?? 0)
+    stateOp(sessionId: sessionId, completion: completion) { session, finish in
+      session.stateSize(sequenceId: seq, completion: finish)
+    }
+  }
+
+  func stashSessionState(
+    sessionId: Int64, sequenceId: Int64, key: String,
+    completion: @escaping (Result<StashResult, Error>) -> Void
+  ) {
+    guard let session = session(for: sessionId) else {
+      completion(.failure(unknownSession(sessionId)))
+      return
+    }
+    session.stashState(
+      sequenceId: llama_seq_id(truncatingIfNeeded: sequenceId), key: key
+    ) { tokens, bytes, error in
+      DispatchQueue.main.async {
+        if let error {
+          completion(
+            .failure(
+              LlamaError(code: "state_failed", message: error, details: nil)))
+        } else {
+          completion(.success(StashResult(tokens: tokens, bytes: bytes)))
+        }
+      }
+    }
+  }
+
+  func restoreStashedState(
+    sessionId: Int64, sequenceId: Int64, key: String,
+    completion: @escaping (Result<Int64, Error>) -> Void
+  ) {
+    let seq = llama_seq_id(truncatingIfNeeded: sequenceId)
+    stateOp(sessionId: sessionId, completion: completion) { session, finish in
+      session.restoreStashedState(sequenceId: seq, key: key, completion: finish)
+    }
+  }
+
+  func dropStashedState(
+    sessionId: Int64, key: String,
     completion: @escaping (Result<Int64, Error>) -> Void
   ) {
     stateOp(sessionId: sessionId, completion: completion) { session, finish in
-      session.loadState(fromPath: path, completion: finish)
+      session.dropStashedState(key: key, completion: finish)
     }
+  }
+
+  func clearSequence(
+    sessionId: Int64, sequenceId: Int64,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
+    guard let session = session(for: sessionId) else {
+      completion(.failure(unknownSession(sessionId)))
+      return
+    }
+    session.clearSequence(
+      llama_seq_id(truncatingIfNeeded: sequenceId)
+    ) { error in
+      DispatchQueue.main.async {
+        if let error {
+          completion(
+            .failure(
+              LlamaError(code: "state_failed", message: error, details: nil)))
+        } else {
+          completion(.success(()))
+        }
+      }
+    }
+  }
+
+  func setImageTokenBudget(
+    sessionId: Int64, imageTokenBudget: Int64?,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
+    guard let session = session(for: sessionId) else {
+      completion(.failure(unknownSession(sessionId)))
+      return
+    }
+    session.setImageTokenBudget(imageTokenBudget) { error in
+      DispatchQueue.main.async {
+        if let error {
+          completion(
+            .failure(
+              LlamaError(
+                code: "image_budget_failed", message: error, details: nil)))
+        } else {
+          completion(.success(()))
+        }
+      }
+    }
+  }
+
+  private func unknownSession(_ sessionId: Int64) -> LlamaError {
+    LlamaError(
+      code: "unknown_session",
+      message: "Unknown session \(sessionId)", details: nil)
   }
 
   /// Shared session-lookup + threading adapter for the state calls: the

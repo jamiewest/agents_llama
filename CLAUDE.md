@@ -8,6 +8,64 @@ Dart/Flutter workspace bridging llama.cpp to two surfaces:
 - `packages/llama_flutter` — iOS/macOS plugin wrapping a vendored
   `llama.xcframework` through a Pigeon bridge (`pigeons/messages.dart`;
   regenerate with `dart run pigeon --input pigeons/messages.dart`).
+- `packages/agents_router` — higher-level orchestration above
+  `llama_orchestrator`: backend-independent `RoutedAgentSpec`s placed onto
+  `AgentBackend`s (`LlamaBackend` over an orchestrator, `ApiBackend` over
+  any `ChatClient` like `OpenAIChatClient`/`GeminiChatClient`,
+  `A2ABackend` over `A2AClient`→`A2AAgent`). The default `RoutingPolicy`
+  filters by capability set → context window → data locality → budget,
+  ranks by spec preference then token cost, probes availability last
+  (unavailable candidates fall through at resolve time). Usage metering:
+  every backend wraps its chat client in `MeteringChatClient`
+  (`wrapClient` seam on `AgentBackend.buildAgent` — mandatory), samples
+  land in `UsageLedger`, budgets act on ledger dollars; A2A has no client
+  seam so it goes unmetered. Runtime failure = re-`resolve` with the
+  failed backend in `exclude` (sessions do not transfer across backends).
+  All decisions/usage stream on `AgentsRouter.events`.
+- `packages/agents_devui` — in-app Flutter dev UI (the workspace's own
+  replacement for the removed Genkit test bed; modeled on Microsoft Agent
+  Framework's DevUI — entity gallery, streaming chat, Events/Usage/Tools
+  debug panel). `DevHost` is the transport-agnostic contract
+  (entities/run-events schema mirrors DevUI's so an HTTP/SSE
+  OpenAI-Responses binding can slot in later); v1 binding is
+  `InProcessDevHost(AgentsRouter)`; launch with `runDevUi(router: …)`.
+  Uses go_router + an `AdaptiveShell` (bottom bar <600dp, rail <1800dp,
+  extended rail + capped/text-scaled content on projector-class widths).
+  The example app (`example/`, standalone, macOS target 13.3 to match
+  llama_flutter) routes three agents across local Gemma + optional
+  OpenAI-compatible API via `--dart-define` (MODEL_PATH, OPENAI_BASE_URL,
+  OPENAI_MODEL, OPENAI_API_KEY); with no local model the llama backend is
+  simply unavailable and routing falls through — useful for demoing
+  availability fallback.
+- `packages/llama_orchestrator` — memory-aware orchestration of Agents
+  Framework agents over one loaded model. `registerAgent(AgentProfile)`
+  builds a real `AIAgent` (`ChatClientAgent` with the profile's
+  name/instructions/tools) per handle; registry API: `agents`,
+  `agent(id)`, `unregisterAgent(id)` (cleans sequence/stash/snapshot).
+  Residency tiers: multi-sequence
+  (`sequenceSlots: N`, one llama.cpp KV sequence per agent — free
+  switches; disables the drafter), engine-side in-memory stash
+  (`stashState`/`restoreStashedState`, RAM-to-RAM swaps), disk snapshots
+  (persistence points only), re-prefill (web). Plus GGUF-header memory
+  estimation and dynamic context sizing with a pure planner (hysteresis +
+  cooldown + pressure fast-path). Design/spec in the package's `SPEC.md`;
+  the example app (`example/`, resolves standalone) demos two agents
+  sharing one Gemma model, with real-model smoke tests for both residency
+  modes in `example/integration_test/`.
+
+## Logging
+
+All packages log through `package:extensions/logging.dart` (the same
+`Logger`/`LoggerFactory` the `agents` port uses) — never `print`,
+`debugPrint`, or `dart:developer` directly. Convention: public entry-point
+classes take an optional `LoggerFactory? loggerFactory`, default to
+`NullLoggerFactory.instance`, create loggers named after the type
+(`createLogger('LlamaOrchestrator')`), and forward the factory to anything
+they construct (orchestrator → chat clients, router backends →
+`ChatClientAgent`/`A2AAgent`, runtime → `LlamaFlutter`/`ModelDownloader`).
+Hosts opt in with e.g.
+`LoggerFactory.create((b) => b..setMinimumLevel(LogLevel.debug)..addDebug())`
+(see the example apps); passing nothing keeps every package silent.
 
 ## Dependency pins — single source of truth
 
@@ -29,85 +87,12 @@ PR review plus CI building the exact artifact.
 llama.cpp and wllama versions may skew freely — wllama embeds its own
 llama.cpp build in the wasm, independent of the native xcframework pin.
 
-## How the xcframework gets installed
+## Detail docs that load on demand
 
-`packages/llama_flutter/scripts/fetch_llama_xcframework.sh` downloads the
-pinned zip from ggml-org/llama.cpp releases, verifies the sha256, and unpacks
-to `darwin/Frameworks/llama.xcframework` (gitignored). A marker file
-(`.llama.xcframework.sha256`, storing `<tag> <sha>`) makes re-runs no-ops.
-
-The podspec (`darwin/llama_flutter.podspec`) runs this script during podspec
-evaluation, so plain `pod install` / `flutter build` works on a fresh checkout.
-That hook is podspec-eval-time on purpose: CocoaPods does not run
-`prepare_command` for `:path` (development) pods — which is how Flutter
-integrates plugins — and `script_phase` runs after `vendored_frameworks`
-resolution. Escape hatch: `LLAMA_FLUTTER_SKIP_FETCH=1`.
-
-`scripts/build_llama_xcframework.sh` is a **fallback only** (source build with
-mtmd patching for old refs); the normal path is the fetch script.
-
-Future note (SPM): if the plugin migrates to Swift Package Manager, a
-`binaryTarget(url:checksum:)` replaces this machinery natively — SPM uses its
-own checksum format (`swift package compute-checksum`), so record that
-alongside the zip sha at migration time.
-
-## Updating dependencies
-
-Weekly: `.github/workflows/update_deps.yml` runs `tool/update_deps.sh` and
-opens/updates a PR on branch `deps/auto-update` (needs repo secret
-`DEPS_PR_TOKEN`, a fine-grained PAT with contents + pull-requests, for CI to
-run on the PR). On demand: dispatch the workflow (optional `llama_tag` input)
-or run locally:
-
-```sh
-tool/update_deps.sh [--llama-only|--wllama-only] [--install] [--summary out.md]
-```
-
-The script takes the latest llama.cpp release tag and wllama npm version,
-downloads the artifacts, sanity-checks them, rewrites `tool/versions.env`, and
-(for wllama) replaces `packages/agents_llama/lib/assets/wasm/wllama.wasm` —
-the wasm is committed so consumers get a working web runtime from `pub get`
-alone. If the wasm moves inside the npm tarball, the script self-heals
-`WLLAMA_WASM_NPM_PATH` when the new location is unambiguous.
-
-### Reviewing an update PR
-
-1. CI green — especially `build-macos` (compiles LlamaSession.swift and links
-   the new framework; undefined-symbol failures mean upstream broke API) and
-   the staging-ABI check.
-2. Skim the upstream release notes linked in the PR body for breaking-change
-   callouts in `llama.h` / `mtmd.h`.
-3. CI proves compile + link, **not behavior**. For anything that matters,
-   spot-check a real generation:
-   `cd packages/llama_flutter/example && flutter test
-   integration_test/model_smoke_test.dart -d macos
-   --dart-define=MODEL_PATH=/path/to/model.gguf`
-4. wllama bumps: the committed wasm must stay 3.x — the web runtime
-   (`llama_runtime_web.dart`) assumes wllama 3.x single-wasm semantics. A 4.x
-   major bump needs a manual look at the wllama changelog first.
-
-## Staging ABI (LlamaExtShim)
-
-`darwin/Classes/LlamaExtShim.{h,cpp}` re-declare two functions from llama.cpp's
-*staging* header `src/llama-ext.h` (not shipped in the xcframework headers)
-and link them by C++ mangling. They power the MTP speculative-decoding path in
-`LlamaSession.swift`. Staging means upstream may change them at any time.
-
-`tool/check_llama_ext_abi.sh [<tag>]` fetches `src/llama-ext.h` at the tag and
-compares the two declarations against canonical signatures embedded in the
-script. It runs in CI on every PR (against the pinned tag) and inside
-`update_deps.sh` (against the candidate tag; a failure still opens the PR so
-the break is visible, and CI keeps it red).
-
-When it fails, update **together**:
-
-1. the re-declared prototypes in `LlamaExtShim.cpp` (and, if the C surface
-   changes, `LlamaExtShim.h`),
-2. the call sites in `LlamaSession.swift` (search `llama_ext_`),
-3. the canonical signature strings in `tool/check_llama_ext_abi.sh`.
-
-The `build-macos` CI job is the link-time backstop: if the mangled symbols
-drift, the example app fails to link.
+- xcframework fetch/install mechanics and the LlamaExtShim staging ABI:
+  `packages/llama_flutter/CLAUDE.md` (loads when working under that package).
+- Dependency-update workflow and the update-PR review checklist: the
+  `update-deps` skill (`.claude/skills/update-deps/SKILL.md`).
 
 ## CI map (`.github/workflows/ci.yml`)
 

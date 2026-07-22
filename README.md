@@ -8,6 +8,43 @@ This workspace keeps the web and VM implementations cohesive:
 - `packages/agents_llama` provides the `ChatClient` adapter, chat formats,
   model abstractions, wllama web runtime, and bundled WASM.
 - `packages/llama_flutter` provides the iOS/macOS llama.cpp bridge.
+- `packages/llama_orchestrator` provides memory-aware orchestration of
+  multiple agents over one loaded local model (KV residency tiers, memory
+  budgeting).
+- `packages/agents_router` provides the higher-level orchestration layer:
+  backend-independent agent specs routed across local llama.cpp, remote
+  OpenAI-compatible/Gemini APIs, and A2A peers by capability set, token
+  cost/budget, data locality, and availability.
+- `packages/agents_devui` provides an in-app Flutter developer UI (modeled
+  on Microsoft Agent Framework's DevUI): agent gallery, streaming chat
+  surface, and a debug panel with events, token usage/cost, and tools —
+  adaptive from phone to projector. Launch it with
+  `runDevUi(router: yourAgentsRouter)`.
+
+## Loading models from Hugging Face
+
+Point a `ModelSpec` at a Hugging Face `resolve` URL
+(`huggingFaceModelUri(repo: …, file: …)` builds one) and both runtimes load
+it straight from the spec:
+
+- **Web** streams from the URL: wllama's cache for files under 2 GiB, an
+  OPFS-cached client-side split above that.
+- **Native** downloads to disk first. Construct the runtime with a cache
+  directory — `NativeLlamaRuntime(artifactCacheDirectory: dir)` — and
+  `loadModel(spec)` downloads the model (plus any mmproj/draft artifacts)
+  with progress, resume of interrupted transfers, and an atomic finalize.
+  Gated repos take a token: `ModelDownloader(authToken: …)`. Hosts that
+  manage downloads themselves keep passing `localPath` as before.
+
+## Chat formats for new models
+
+`resolveChatFormat(name)` maps a configured format name to its
+implementation; `registerChatFormat(name, format)` adds or overrides a
+family at startup without modifying this package. To follow whatever model
+file is actually loaded, read the GGUF's own metadata:
+`detectChatFormatNameForGguf(headerBytes)` inspects
+`tokenizer.chat_template` and `general.architecture` and returns a registry
+name, which `LlamaChatClient.formatResolver` can apply per request.
 
 ## Development
 

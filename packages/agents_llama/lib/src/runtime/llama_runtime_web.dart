@@ -6,9 +6,11 @@ import 'dart:js_interop_unsafe';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:extensions/logging.dart';
 import 'package:web/web.dart' as web;
 
 import '../models/model_spec.dart';
+import 'artifact_cache_name.dart';
 import 'gguf_split.dart';
 import 'llama_runtime_api.dart';
 import 'stop_sequence_filter.dart';
@@ -23,7 +25,8 @@ const int _maxWebModelBytes = 0x7fffffff;
 const String _largeModelCacheDir = 'agents_llama_large_models';
 
 /// Creates the wllama runtime for Flutter web.
-LlamaRuntime createLlamaRuntime() => WebLlamaRuntime();
+LlamaRuntime createLlamaRuntime({LoggerFactory? loggerFactory}) =>
+    WebLlamaRuntime(loggerFactory: loggerFactory);
 
 /// Loads GGUF models through a page-provided wllama JavaScript constructor.
 ///
@@ -31,6 +34,15 @@ LlamaRuntime createLlamaRuntime() => WebLlamaRuntime();
 /// model is loaded. The package provides the wasm asset paths expected by that
 /// constructor.
 final class WebLlamaRuntime implements LlamaRuntime {
+  /// Creates the runtime. [loggerFactory] supplies the model-staging logger;
+  /// null logs nothing.
+  WebLlamaRuntime({LoggerFactory? loggerFactory})
+    : _logger = (loggerFactory ?? NullLoggerFactory.instance).createLogger(
+        'WebLlamaRuntime',
+      );
+
+  final Logger _logger;
+
   @override
   bool get supportsMultiThreading => web.window.crossOriginIsolated;
 
@@ -68,17 +80,17 @@ final class WebLlamaRuntime implements LlamaRuntime {
     );
 
     final selectedLocalPath = localPath?.trim();
-    final selectedMmprojPath = localMmprojPath?.trim();
     if (selectedLocalPath != null && selectedLocalPath.isNotEmpty) {
-      final blobs = <web.Blob>[
-        ...await _asLoadableParts(await _fetchBlob(selectedLocalPath)),
-      ];
-      if (selectedMmprojPath != null && selectedMmprojPath.isNotEmpty) {
-        // wllama identifies the projector blob by its GGUF metadata
-        // (general.architecture == "clip"), so order does not matter.
-        blobs.add(await _fetchBlob(selectedMmprojPath));
-      }
-      await _loadFromBlobs(instance, blobs, spec);
+      _logger.logInformation(
+        'Loading model "${spec.id}" from local blob URL '
+        '(contextSize: ${spec.contextSize}).',
+      );
+      await _loadFromLocalBlobs(
+        instance,
+        spec,
+        modelUrl: selectedLocalPath,
+        mmprojUrl: localMmprojPath?.trim(),
+      );
       return _WebLlamaSession(instance, spec.contextSize);
     }
 
@@ -88,19 +100,66 @@ final class WebLlamaRuntime implements LlamaRuntime {
     // models keep wllama's own URL download cache.
     final contentLength = await _fetchContentLength(spec.modelUrl);
     if (contentLength != null && contentLength > _maxWebModelBytes) {
-      final model = await _cachedLargeModel(
-        spec.modelUrl,
-        contentLength,
-        onProgress,
+      _logger.logInformation(
+        'Loading oversized model "${spec.id}" ($contentLength bytes) via '
+        'OPFS client-side split (contextSize: ${spec.contextSize}).',
       );
-      final blobs = <web.Blob>[
-        ...await _asLoadableParts(model),
-        if (spec.mmprojUrl != null) await _fetchBlob(spec.mmprojUrl.toString()),
-      ];
-      await _loadFromBlobs(instance, blobs, spec);
-      return _WebLlamaSession(instance, spec.contextSize);
+      await _loadOversizedFromUrl(instance, spec, contentLength, onProgress);
+    } else {
+      _logger.logInformation(
+        'Loading model "${spec.id}" from ${spec.modelUrl} '
+        '(contextSize: ${spec.contextSize}).',
+      );
+      await _loadFromUrl(instance, spec, onProgress);
     }
+    return _WebLlamaSession(instance, spec.contextSize);
+  }
 
+  /// Stages already-resolved blob URLs (splitting the model if oversized)
+  /// and loads them.
+  static Future<void> _loadFromLocalBlobs(
+    JSObject instance,
+    ModelSpec spec, {
+    required String modelUrl,
+    String? mmprojUrl,
+  }) async {
+    final blobs = <web.Blob>[
+      ...await _asLoadableParts(await _fetchBlob(modelUrl)),
+    ];
+    if (mmprojUrl != null && mmprojUrl.isNotEmpty) {
+      // wllama identifies the projector blob by its GGUF metadata
+      // (general.architecture == "clip"), so order does not matter.
+      blobs.add(await _fetchBlob(mmprojUrl));
+    }
+    await _loadFromBlobs(instance, blobs, spec);
+  }
+
+  /// Downloads a model too large for wllama's URL cache into OPFS, splits
+  /// it client-side, and loads the parts.
+  static Future<void> _loadOversizedFromUrl(
+    JSObject instance,
+    ModelSpec spec,
+    int contentLength,
+    LlamaLoadProgress? onProgress,
+  ) async {
+    final model = await _cachedLargeModel(
+      spec.modelUrl,
+      contentLength,
+      onProgress,
+    );
+    final blobs = <web.Blob>[
+      ...await _asLoadableParts(model),
+      if (spec.mmprojUrl != null) await _fetchBlob(spec.mmprojUrl.toString()),
+    ];
+    await _loadFromBlobs(instance, blobs, spec);
+  }
+
+  /// Loads directly from the spec's URLs through wllama's own download cache.
+  static Future<void> _loadFromUrl(
+    JSObject instance,
+    ModelSpec spec,
+    LlamaLoadProgress? onProgress,
+  ) async {
     await instance.callMethodVarArgs<JSPromise<JSAny?>>(
       'loadModelFromUrl'.toJS,
       [
@@ -117,8 +176,6 @@ final class WebLlamaRuntime implements LlamaRuntime {
         }.jsify(),
       ],
     ).toDart;
-
-    return _WebLlamaSession(instance, spec.contextSize);
   }
 
   static Future<void> _loadFromBlobs(
@@ -209,7 +266,7 @@ final class WebLlamaRuntime implements LlamaRuntime {
       return response.blob().toDart;
     }
 
-    final name = _cacheFileName(modelUrl);
+    final name = stableArtifactFileName(modelUrl);
     try {
       final existing = await cacheDir.getFileHandle(name).toDart;
       final file = await existing.getFile().toDart;
@@ -249,23 +306,6 @@ final class WebLlamaRuntime implements LlamaRuntime {
       // Best-effort only.
     }
     return (await handle.getFile().toDart);
-  }
-
-  /// A stable OPFS-safe cache name for [modelUrl].
-  static String _cacheFileName(Uri modelUrl) {
-    final url = modelUrl.toString();
-    // djb2 kept within 32 bits; the multiplier is small enough that the
-    // intermediate stays exact in JS doubles on the web backend.
-    var hash = 5381;
-    for (final unit in url.codeUnits) {
-      hash = (hash * 33 + unit) & 0xffffffff;
-    }
-    final tail = modelUrl.pathSegments.isEmpty
-        ? 'model'
-        : modelUrl.pathSegments.last;
-    var safeTail = tail.replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_');
-    if (safeTail.length > 64) safeTail = safeTail.substring(0, 64);
-    return '${hash.toRadixString(16)}-$safeTail';
   }
 
   static Future<web.Response> _fetchOk(String url) async {
@@ -336,7 +376,8 @@ final class _WebLlamaSession implements LlamaSession {
   /// prose, which is what we want for a conservative "does it fit" guard.
   static const double _charsPerToken = 3;
 
-  JSObject? _abortController;
+  /// Aborts the in-flight run, set by [generate] for [cancel] to invoke.
+  void Function()? _abortCurrentRun;
 
   @override
   Stream<String> generate(
@@ -349,8 +390,16 @@ final class _WebLlamaSession implements LlamaSession {
     List<String> stopSequences = const <String>[],
     List<Uint8List>? media,
     List<LlamaChatTurn>? turns,
+    int sequenceId = 0,
     LlamaStatsCallback? onStats,
   }) {
+    if (sequenceId != 0) {
+      throw ArgumentError.value(
+        sequenceId,
+        'sequenceId',
+        'wllama has no KV-sequence support; only sequence 0 exists.',
+      );
+    }
     final isMediaTurn = media != null && media.isNotEmpty;
     if (isMediaTurn) {
       if (turns == null) {
@@ -402,8 +451,20 @@ final class _WebLlamaSession implements LlamaSession {
       effectiveMaxTokens = maxTokens.clamp(1, room);
     }
 
+    // wllama has no server-side stop sequences and keeps generating to
+    // `max_tokens` unless aborted, so every way this run can end early — a
+    // stop-sequence match in the Dart filter, cancel(), or the listener
+    // unsubscribing — must abort the underlying completion. `deliberateAbort`
+    // marks the resulting promise rejection as a normal end, not an error.
+    var deliberateAbort = false;
+    var stopMatched = false;
     final abortController = _createAbortController();
-    _abortController = abortController;
+    void abortRun() {
+      deliberateAbort = true;
+      abortController?.callMethod<JSAny?>('abort'.toJS);
+    }
+
+    _abortCurrentRun = abortRun;
     final abortSignal = abortController?.getProperty<JSAny?>('signal'.toJS);
 
     final options =
@@ -439,27 +500,59 @@ final class _WebLlamaSession implements LlamaSession {
       }
     }).toJS;
 
+    final requestedMaxTokens = effectiveMaxTokens;
+    var settled = false;
+    // Closes the token controller and then reports stats (best-effort).
+    // Invoked exactly once, from whichever of the promise's resolution or a
+    // deliberate abort happens first. The close is awaited before the finish
+    // reason is read so the stop filter has consumed every queued token —
+    // a stop sequence in the final pieces still counts.
+    Future<void> settle() async {
+      if (settled) return;
+      settled = true;
+      // Snapshot before the close: draining the stream ends the consumer,
+      // whose exit abort (see _abortOnExit) must not read as a cancellation.
+      final wasCancelled = deliberateAbort;
+      if (!controller.isClosed) await controller.close();
+      if (onStats != null) {
+        final promptTokens = await promptTokenCount;
+        if (promptTokens != null) {
+          final LlamaFinishReason reason;
+          if (stopMatched) {
+            reason = LlamaFinishReason.stopSequence;
+          } else if (wasCancelled) {
+            reason = LlamaFinishReason.cancelled;
+          } else if (generatedCount >= requestedMaxTokens) {
+            reason = LlamaFinishReason.maxTokens;
+          } else {
+            reason = LlamaFinishReason.eogToken;
+          }
+          onStats(
+            LlamaGenerationStats(
+              promptTokenCount: promptTokens,
+              cachedTokenCount: 0,
+              generatedTokenCount: generatedCount,
+              finishReason: reason,
+            ),
+          );
+        }
+      }
+    }
+
     final method = isMediaTurn ? 'createChatCompletion' : 'createCompletion';
     unawaited(
       _wllama
           .callMethod<JSPromise<JSAny?>>(method.toJS, options)
           .toDart
-          .then((_) async {
-            if (onStats != null) {
-              final promptTokens = await promptTokenCount;
-              if (promptTokens != null) {
-                onStats(
-                  LlamaGenerationStats(
-                    promptTokenCount: promptTokens,
-                    cachedTokenCount: 0,
-                    generatedTokenCount: generatedCount,
-                  ),
-                );
-              }
+          .then((_) => settle())
+          .catchError((Object error, StackTrace stackTrace) async {
+            // A rejection caused by our own abort() is a normal early end
+            // (stop sequence, cancel, or unsubscribe), not a failure.
+            if (deliberateAbort) {
+              await settle();
+              return;
             }
-            if (!controller.isClosed) controller.close();
-          })
-          .catchError((Object error, StackTrace stackTrace) {
+            settled = true;
             if (!controller.isClosed) {
               controller
                 ..addError(error, stackTrace)
@@ -468,7 +561,26 @@ final class _WebLlamaSession implements LlamaSession {
           }),
     );
 
-    return StopSequenceFilter(stopSequences).bind(controller.stream);
+    final filtered = StopSequenceFilter(
+      stopSequences,
+      onStop: () => stopMatched = true,
+    ).bind(controller.stream);
+    return _abortOnExit(filtered, abortRun);
+  }
+
+  /// Yields [source], guaranteeing [abort] runs when the consumer is done
+  /// with the stream — a stop sequence matched, the listener cancelled, or
+  /// the stream ended naturally (where the abort is a no-op because the
+  /// completion promise has already settled).
+  static Stream<String> _abortOnExit(
+    Stream<String> source,
+    void Function() abort,
+  ) async* {
+    try {
+      yield* source;
+    } finally {
+      abort();
+    }
   }
 
   /// Sizes [prompt] with wllama's tokenizer; null when tokenization fails.
@@ -516,10 +628,53 @@ final class _WebLlamaSession implements LlamaSession {
 
   @override
   Future<void> cancel() async {
-    final abortController = _abortController;
-    if (abortController != null) {
-      abortController.callMethod<JSAny?>('abort'.toJS);
-    }
+    _abortCurrentRun?.call();
+  }
+
+  @override
+  LlamaSessionCapabilities get capabilities => const LlamaSessionCapabilities(
+    canPersistState: false,
+    reportsStateSize: false,
+  );
+
+  @override
+  Future<int> saveState(String path, {int sequenceId = 0}) async => 0;
+
+  @override
+  Future<int> loadState(String path, {int sequenceId = 0}) async {
+    throw UnsupportedError(
+      'wllama exposes no KV-cache state restore; the web local llama '
+      'runtime re-prefills instead.',
+    );
+  }
+
+  @override
+  Future<int> stateSizeBytes({int sequenceId = 0}) async => 0;
+
+  @override
+  Future<LlamaStashResult> stashState(String key, {int sequenceId = 0}) async =>
+      (tokens: 0, bytes: 0);
+
+  @override
+  Future<int> restoreStashedState(String key, {int sequenceId = 0}) async {
+    throw UnsupportedError(
+      'wllama exposes no KV-cache state restore; the web local llama '
+      'runtime re-prefills instead.',
+    );
+  }
+
+  @override
+  Future<int> dropStashedState(String key) async => 0;
+
+  @override
+  Future<void> clearSequence(int sequenceId) async {}
+
+  @override
+  Future<void> setImageTokenBudget(int? imageTokenBudget) async {
+    throw UnsupportedError(
+      'wllama exposes no image token budget; the web local llama runtime '
+      'uses the model\'s metadata default.',
+    );
   }
 
   @override

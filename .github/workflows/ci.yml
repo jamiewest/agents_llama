@@ -38,6 +38,18 @@ jobs:
       - run: flutter test --platform chrome test/web_runtime_smoke_test.dart
         working-directory: packages/agents_llama
       - run: flutter analyze
+        working-directory: packages/agents_router
+      - run: flutter test
+        working-directory: packages/agents_router
+      - run: flutter analyze
+        working-directory: packages/agents_devui
+      - run: flutter test
+        working-directory: packages/agents_devui
+      - run: flutter analyze
+        working-directory: packages/llama_orchestrator
+      - run: flutter test
+        working-directory: packages/llama_orchestrator
+      - run: flutter analyze
         working-directory: packages/llama_flutter
       - name: Verify generated Pigeon bridge
         run: |

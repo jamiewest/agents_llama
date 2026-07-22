@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:agents/agents.dart';
 import 'package:agents_llama/agents_llama.dart';
@@ -32,6 +34,7 @@ final class _RecordingSession implements LlamaSession {
     List<String> stopSequences = const <String>[],
     List<Uint8List>? media,
     List<LlamaChatTurn>? turns,
+    int sequenceId = 0,
     LlamaStatsCallback? onStats,
   }) {
     this.prompt = prompt;
@@ -44,6 +47,107 @@ final class _RecordingSession implements LlamaSession {
 
   @override
   Future<void> cancel() async {}
+
+  @override
+  LlamaSessionCapabilities get capabilities => const LlamaSessionCapabilities(
+    canPersistState: false,
+    reportsStateSize: false,
+  );
+
+  @override
+  Future<int> saveState(String path, {int sequenceId = 0}) async => 0;
+
+  @override
+  Future<int> loadState(String path, {int sequenceId = 0}) async =>
+      throw UnsupportedError('fake');
+
+  @override
+  Future<int> stateSizeBytes({int sequenceId = 0}) async => 0;
+
+  @override
+  Future<LlamaStashResult> stashState(String key, {int sequenceId = 0}) async =>
+      (tokens: 0, bytes: 0);
+
+  @override
+  Future<int> restoreStashedState(String key, {int sequenceId = 0}) async =>
+      throw UnsupportedError('fake');
+
+  @override
+  Future<int> dropStashedState(String key) async => 0;
+
+  @override
+  Future<void> clearSequence(int sequenceId) async {}
+
+  @override
+  Future<void> setImageTokenBudget(int? imageTokenBudget) async {}
+
+  @override
+  Future<void> dispose() async {}
+}
+
+/// A session whose token stream stays open until [cancel] closes it, for
+/// exercising the cancellation path.
+final class _CancellableSession implements LlamaSession {
+  final StreamController<String> tokens = StreamController<String>();
+  bool cancelCalled = false;
+  bool generateCalled = false;
+
+  @override
+  Stream<String> generate(
+    String prompt, {
+    int maxTokens = 256,
+    double temperature = 0.8,
+    int? topK,
+    double? topP,
+    int? seed,
+    List<String> stopSequences = const <String>[],
+    List<Uint8List>? media,
+    List<LlamaChatTurn>? turns,
+    int sequenceId = 0,
+    LlamaStatsCallback? onStats,
+  }) {
+    generateCalled = true;
+    return tokens.stream;
+  }
+
+  @override
+  Future<void> cancel() async {
+    cancelCalled = true;
+    await tokens.close();
+  }
+
+  @override
+  LlamaSessionCapabilities get capabilities => const LlamaSessionCapabilities(
+    canPersistState: false,
+    reportsStateSize: false,
+  );
+
+  @override
+  Future<int> saveState(String path, {int sequenceId = 0}) async => 0;
+
+  @override
+  Future<int> loadState(String path, {int sequenceId = 0}) async =>
+      throw UnsupportedError('fake');
+
+  @override
+  Future<int> stateSizeBytes({int sequenceId = 0}) async => 0;
+
+  @override
+  Future<LlamaStashResult> stashState(String key, {int sequenceId = 0}) async =>
+      (tokens: 0, bytes: 0);
+
+  @override
+  Future<int> restoreStashedState(String key, {int sequenceId = 0}) async =>
+      throw UnsupportedError('fake');
+
+  @override
+  Future<int> dropStashedState(String key) async => 0;
+
+  @override
+  Future<void> clearSequence(int sequenceId) async {}
+
+  @override
+  Future<void> setImageTokenBudget(int? imageTokenBudget) async {}
 
   @override
   Future<void> dispose() async {}
@@ -180,6 +284,49 @@ void main() {
       expect(turns.last.text, 'What is in this picture?');
       expect(turns.last.images.single, same(imageBytes));
       expect(turns.last.audio, isEmpty);
+    });
+
+    test('tiles attached images into crops when configured', () async {
+      final session = _RecordingSession();
+      final client = LlamaChatClient(
+        sessionProvider: () async => session,
+        format: const Lfm2ChatFormat(),
+        contextSize: 4096,
+        imageTiling: const ImageTiling(minimumEdge: 10),
+      );
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawRect(
+        const ui.Rect.fromLTWH(0, 0, 100, 80),
+        ui.Paint()..color = const ui.Color(0xFF336699),
+      );
+      final image = await recorder.endRecording().toImage(100, 80);
+      final imageBytes = (await image.toByteData(
+        format: ui.ImageByteFormat.png,
+      ))!.buffer.asUint8List();
+
+      await client.getResponse(
+        messages: [
+          ChatMessage(
+            role: ChatRole.user,
+            contents: [
+              TextContent('Transcribe this page'),
+              DataContent(imageBytes, mediaType: 'image/png'),
+            ],
+          ),
+        ],
+        cancellationToken: CancellationToken.none,
+      );
+
+      // One 2x2 grid of crops: four media entries, four markers in the
+      // rendered prompt, and four images on the structured user turn.
+      expect(session.media, hasLength(4));
+      expect(
+        Lfm2ChatTemplate.mediaMarker
+            .allMatches(session.prompt!)
+            .length,
+        4,
+      );
+      expect(session.turns!.last.images, hasLength(4));
     });
 
     test('passes audio media and typed audio turns for Gemma 4', () async {
@@ -340,6 +487,42 @@ void main() {
       expect(usage.outputTokenCount, 25);
       expect(usage.totalTokenCount, 125);
       expect(usage.cachedInputTokenCount, 60);
+      expect(usage.additionalCounts, isNull);
+      expect(updates.last.finishReason, isNull);
+    });
+
+    test('surfaces finish reason and timing counts when reported', () async {
+      final session = _RecordingSession(
+        stats: const LlamaGenerationStats(
+          promptTokenCount: 100,
+          cachedTokenCount: 60,
+          generatedTokenCount: 25,
+          finishReason: LlamaFinishReason.eogToken,
+          prefillDuration: Duration(milliseconds: 120),
+          decodeDuration: Duration(milliseconds: 500),
+          draftedTokenCount: 30,
+          acceptedTokenCount: 21,
+        ),
+      );
+      final client = LlamaChatClient(
+        sessionProvider: () async => session,
+        format: const Lfm2ChatFormat(),
+        contextSize: 4096,
+      );
+
+      final updates = await client
+          .getStreamingResponse(
+            messages: [ChatMessage.fromText(ChatRole.user, 'Hi')],
+          )
+          .toList();
+
+      expect(updates.last.finishReason, ChatFinishReason.stop);
+      expect(updates.last.usage?.additionalCounts, {
+        'prefillMicroseconds': 120000,
+        'decodeMicroseconds': 500000,
+        'draftedTokenCount': 30,
+        'acceptedTokenCount': 21,
+      });
     });
 
     test(
@@ -350,6 +533,7 @@ void main() {
             promptTokenCount: 40,
             cachedTokenCount: 0,
             generatedTokenCount: 8,
+            finishReason: LlamaFinishReason.maxTokens,
           ),
         );
         final client = LlamaChatClient(
@@ -364,6 +548,7 @@ void main() {
 
         expect(response.usage?.inputTokenCount, 40);
         expect(response.usage?.outputTokenCount, 8);
+        expect(response.finishReason, ChatFinishReason.length);
         expect(response.text, 'Hello!');
       },
     );
@@ -383,6 +568,52 @@ void main() {
           .toList();
 
       expect(updates.every((u) => u.usage == null), isTrue);
+    });
+  });
+
+  group('cancellation', () {
+    test('forwards a cancellation request to the session', () async {
+      final session = _CancellableSession();
+      final client = LlamaChatClient(
+        sessionProvider: () async => session,
+        format: const Lfm2ChatFormat(),
+        contextSize: 4096,
+      );
+      final source = CancellationTokenSource();
+
+      final done = client
+          .getStreamingResponse(
+            messages: [ChatMessage.fromText(ChatRole.user, 'Hi')],
+            cancellationToken: source.token,
+          )
+          .drain<void>();
+      // Let the generator reach the token stream, then cancel mid-flight.
+      await pumpEventQueue();
+      expect(session.generateCalled, isTrue);
+      source.cancel();
+      await done;
+
+      expect(session.cancelCalled, isTrue);
+    });
+
+    test('an already-cancelled token skips generation entirely', () async {
+      final session = _CancellableSession();
+      final client = LlamaChatClient(
+        sessionProvider: () async => session,
+        format: const Lfm2ChatFormat(),
+        contextSize: 4096,
+      );
+      final source = CancellationTokenSource()..cancel();
+
+      final updates = await client
+          .getStreamingResponse(
+            messages: [ChatMessage.fromText(ChatRole.user, 'Hi')],
+            cancellationToken: source.token,
+          )
+          .toList();
+
+      expect(updates, isEmpty);
+      expect(session.generateCalled, isFalse);
     });
   });
 }

@@ -43,6 +43,7 @@ class ModelLoadRequest {
     required this.contextSize,
     required this.gpuLayers,
     this.mmprojPath,
+    this.imageTokenBudget,
     this.draftModel,
   });
 
@@ -64,11 +65,30 @@ class ModelLoadRequest {
   /// text-only.
   String? mmprojPath;
 
+  /// Vision-encoder token budget per image (mtmd `image_min_tokens` and
+  /// `image_max_tokens`, both set to this value).
+  ///
+  /// Only meaningful with [mmprojPath], for vision models with dynamic
+  /// resolution. Gemma supports 70, 140, 280, 560, or 1120; higher budgets
+  /// trade prefill time for fidelity (1120 suits OCR / small text). Null
+  /// keeps the model's metadata default. The physical batch is floored at
+  /// this value so the encoder's non-causal image chunk fits one ubatch.
+  int? imageTokenBudget;
+
   /// Optional drafter model enabling speculative decoding.
   ///
   /// Null disables speculation; the session then behaves exactly as a
   /// single-model session.
   DraftModelOptions? draftModel;
+
+  /// Number of independent KV-cache sequences the context supports
+  /// (`n_seq_max`). Null or `1` keeps the classic single-sequence session.
+  ///
+  /// With N sequences, [contextSize] is the TOTAL KV budget and each
+  /// sequence gets `contextSize / N` positions. Generations target a
+  /// sequence via [GenerationRequest.sequenceId]. Speculative decoding
+  /// (draft models) only runs on sequence 0.
+  int? maxSequences;
 }
 
 /// Parameters for a single generation run against a loaded session.
@@ -123,6 +143,78 @@ class GenerationRequest {
   /// [ModelLoadRequest.mmprojPath]; otherwise ignored. Null or empty runs a
   /// text-only generation.
   List<Uint8List>? images;
+
+  /// KV-cache sequence this generation runs in. Null means sequence 0.
+  ///
+  /// Only meaningful when the session was loaded with
+  /// [ModelLoadRequest.maxSequences] > 1; each sequence keeps its own
+  /// prompt-prefix cache. Speculative decoding is bypassed for non-zero
+  /// sequences.
+  int? sequenceId;
+}
+
+/// Why a generation run stopped.
+enum FinishReason {
+  /// The model produced an end-of-generation token.
+  eogToken,
+
+  /// The run reached [GenerationRequest.maxTokens].
+  maxTokens,
+
+  /// A [GenerationRequest.stopSequences] entry matched.
+  stopSequence,
+
+  /// The context window filled before the run ended naturally.
+  contextFull,
+
+  /// The run was cancelled via [LlamaHostApi.cancelGeneration].
+  cancelled,
+
+  /// The native runtime ended the run early after an unrecoverable internal
+  /// condition (e.g. a failed speculative rollback). Text streamed before
+  /// this point is valid.
+  aborted,
+}
+
+/// Token accounting and timing for one generation run, delivered on the
+/// final [TokenEvent].
+class GenerationStats {
+  GenerationStats({
+    required this.promptTokenCount,
+    required this.cachedTokenCount,
+    required this.generatedTokenCount,
+    required this.finishReason,
+    required this.prefillMicroseconds,
+    required this.decodeMicroseconds,
+    this.draftedTokenCount,
+    this.acceptedTokenCount,
+  });
+
+  /// Prompt tokens fed to the model (including the reused prefix).
+  int promptTokenCount;
+
+  /// Prompt tokens served from the reused KV-cache prefix.
+  int cachedTokenCount;
+
+  /// Tokens generated.
+  int generatedTokenCount;
+
+  /// Why the run stopped.
+  FinishReason finishReason;
+
+  /// Wall-clock time spent ingesting the prompt, in microseconds.
+  int prefillMicroseconds;
+
+  /// Wall-clock time spent in the decode loop, in microseconds.
+  int decodeMicroseconds;
+
+  /// Tokens proposed by the draft model across the run; null when the
+  /// session runs without speculative decoding.
+  int? draftedTokenCount;
+
+  /// Drafted tokens the main model accepted; null when the session runs
+  /// without speculative decoding.
+  int? acceptedTokenCount;
 }
 
 /// A single streamed generation event.
@@ -135,9 +227,7 @@ class TokenEvent {
     this.text,
     required this.done,
     this.error,
-    this.promptTokenCount,
-    this.cachedTokenCount,
-    this.generatedTokenCount,
+    this.stats,
   });
 
   int sessionId;
@@ -145,15 +235,9 @@ class TokenEvent {
   bool done;
   String? error;
 
-  /// Number of prompt tokens fed to the model, set on the `done` event.
-  int? promptTokenCount;
-
-  /// Prompt tokens served from the reused KV-cache prefix, set on the
-  /// `done` event.
-  int? cachedTokenCount;
-
-  /// Number of tokens generated, set on the `done` event.
-  int? generatedTokenCount;
+  /// Accounting for the completed run, set on the `done` event (absent when
+  /// [error] is set).
+  GenerationStats? stats;
 }
 
 /// Control surface implemented natively (Swift) and called from Dart.
@@ -169,27 +253,92 @@ abstract class LlamaHostApi {
   /// Requests cancellation of an in-flight generation for [sessionId].
   void cancelGeneration(int sessionId);
 
-  /// Saves the session's KV-cache state (and its token ledger) to [path].
+  /// Saves one sequence's KV-cache state (and its token ledger) to [path].
   ///
-  /// Returns the number of tokens covered by the snapshot: positive on
-  /// success, `0` when the session holds no reusable cache (no file is
-  /// written). Runs on the session's serial queue, so it cannot interleave
-  /// with generation.
+  /// [sequenceId] null means sequence 0. Returns the number of tokens
+  /// covered by the snapshot: positive on success, `0` when the sequence
+  /// holds no reusable cache (no file is written). Runs on the session's
+  /// serial queue, so it cannot interleave with generation.
   @async
-  int saveSessionState(int sessionId, String path);
+  int saveSessionState(int sessionId, String path, int? sequenceId);
 
-  /// Restores KV-cache state previously written by [saveSessionState].
+  /// Restores KV-cache state previously written by [saveSessionState] into
+  /// [sequenceId] (null = sequence 0).
   ///
-  /// Replaces the session's current cache contents. Returns the number of
+  /// Replaces that sequence's current cache contents. Returns the number of
   /// tokens restored. Fails (throws) when the file is missing, corrupt, or
-  /// was written by an incompatible model — the session is left with an
+  /// was written by an incompatible model — the sequence is left with an
   /// empty cache in that case, so the next generation simply prefills from
   /// scratch.
   @async
-  int loadSessionState(int sessionId, String path);
+  int loadSessionState(int sessionId, String path, int? sequenceId);
+
+  /// Measures the byte size of one sequence's current state (KV cache plus
+  /// bookkeeping) without writing it anywhere.
+  ///
+  /// This is the exact size [saveSessionState] would write for the current
+  /// cache, so orchestrating callers can budget memory or disk before
+  /// snapshotting. Runs on the session's serial queue, so it cannot
+  /// interleave with generation.
+  @async
+  int getSessionStateSize(int sessionId, int? sequenceId);
+
+  /// Copies one sequence's KV state into an in-memory, native-side stash
+  /// under [key], without touching the sequence itself.
+  ///
+  /// The blob never crosses the platform channel — restoring later is a
+  /// RAM-to-RAM copy, far faster than the file path. The stash lives and
+  /// dies with the session (disposed with it). An existing entry under
+  /// [key] is replaced. Returns zero counts when the sequence holds no
+  /// reusable cache (nothing is stashed).
+  @async
+  StashResult stashSessionState(int sessionId, int sequenceId, String key);
+
+  /// Restores stashed state saved under [key] into [sequenceId], replacing
+  /// that sequence's current cache. The stash entry is kept (drop it
+  /// explicitly with [dropStashedState]).
+  ///
+  /// Returns the number of tokens restored; fails (throws) when [key] has
+  /// no entry or the copy fails, leaving the sequence's cache empty.
+  @async
+  int restoreStashedState(int sessionId, int sequenceId, String key);
+
+  /// Removes the stash entry under [key], freeing its memory. Returns the
+  /// number of bytes freed (`0` when no entry existed).
+  @async
+  int dropStashedState(int sessionId, String key);
+
+  /// Erases one sequence's KV cache and prompt ledger. Queued behind any
+  /// in-flight generation like every other session operation.
+  @async
+  void clearSequence(int sessionId, int sequenceId);
+
+  /// Changes the per-image vision token budget for subsequent image turns
+  /// (see [ModelLoadRequest.imageTokenBudget]); null restores the model's
+  /// metadata default.
+  ///
+  /// The mtmd context is freed so the next image turn re-creates it with
+  /// the new budget — a projector reload from disk, while the LLM context
+  /// and KV caches stay untouched. Fails when the budget exceeds the
+  /// micro-batch size fixed at load (`n_ubatch`); raising it beyond that
+  /// requires reloading the model.
+  @async
+  void setImageTokenBudget(int sessionId, int? imageTokenBudget);
 
   /// Frees the model/context associated with [sessionId].
   void disposeSession(int sessionId);
+}
+
+/// Result of [LlamaHostApi.stashSessionState].
+class StashResult {
+  StashResult({required this.tokens, required this.bytes});
+
+  /// Tokens the stashed state covers (`0` = nothing was stashed).
+  int tokens;
+
+  /// Size of the stashed blob in bytes (counts against process memory
+  /// until dropped or the session is disposed).
+  int bytes;
 }
 
 /// Token stream delivered from native to Dart via an `EventChannel`.

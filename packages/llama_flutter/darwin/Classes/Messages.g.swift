@@ -174,6 +174,24 @@ func deepHashMessages(value: Any?, hasher: inout Hasher) {
 }
 
 
+/// Why a generation run stopped.
+enum FinishReason: Int {
+  /// The model produced an end-of-generation token.
+  case eogToken = 0
+  /// The run reached [GenerationRequest.maxTokens].
+  case maxTokens = 1
+  /// A [GenerationRequest.stopSequences] entry matched.
+  case stopSequence = 2
+  /// The context window filled before the run ended naturally.
+  case contextFull = 3
+  /// The run was cancelled via [LlamaHostApi.cancelGeneration].
+  case cancelled = 4
+  /// The native runtime ended the run early after an unrecoverable internal
+  /// condition (e.g. a failed speculative rollback). Text streamed before
+  /// this point is valid.
+  case aborted = 5
+}
+
 /// Parameters for an optional drafter (assistant) model that enables
 /// speculative decoding.
 ///
@@ -247,11 +265,28 @@ struct ModelLoadRequest: Hashable {
   /// image input via [GenerationRequest.images]. Null keeps the session
   /// text-only.
   var mmprojPath: String? = nil
+  /// Vision-encoder token budget per image (mtmd `image_min_tokens` and
+  /// `image_max_tokens`, both set to this value).
+  ///
+  /// Only meaningful with [mmprojPath], for vision models with dynamic
+  /// resolution. Gemma supports 70, 140, 280, 560, or 1120; higher budgets
+  /// trade prefill time for fidelity (1120 suits OCR / small text). Null
+  /// keeps the model's metadata default. The physical batch is floored at
+  /// this value so the encoder's non-causal image chunk fits one ubatch.
+  var imageTokenBudget: Int64? = nil
   /// Optional drafter model enabling speculative decoding.
   ///
   /// Null disables speculation; the session then behaves exactly as a
   /// single-model session.
   var draftModel: DraftModelOptions? = nil
+  /// Number of independent KV-cache sequences the context supports
+  /// (`n_seq_max`). Null or `1` keeps the classic single-sequence session.
+  ///
+  /// With N sequences, [contextSize] is the TOTAL KV budget and each
+  /// sequence gets `contextSize / N` positions. Generations target a
+  /// sequence via [GenerationRequest.sequenceId]. Speculative decoding
+  /// (draft models) only runs on sequence 0.
+  var maxSequences: Int64? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -260,14 +295,18 @@ struct ModelLoadRequest: Hashable {
     let contextSize = pigeonVar_list[1] as! Int64
     let gpuLayers = pigeonVar_list[2] as! Int64
     let mmprojPath: String? = nilOrValue(pigeonVar_list[3])
-    let draftModel: DraftModelOptions? = nilOrValue(pigeonVar_list[4])
+    let imageTokenBudget: Int64? = nilOrValue(pigeonVar_list[4])
+    let draftModel: DraftModelOptions? = nilOrValue(pigeonVar_list[5])
+    let maxSequences: Int64? = nilOrValue(pigeonVar_list[6])
 
     return ModelLoadRequest(
       modelPath: modelPath,
       contextSize: contextSize,
       gpuLayers: gpuLayers,
       mmprojPath: mmprojPath,
-      draftModel: draftModel
+      imageTokenBudget: imageTokenBudget,
+      draftModel: draftModel,
+      maxSequences: maxSequences
     )
   }
   func toList() -> [Any?] {
@@ -276,14 +315,16 @@ struct ModelLoadRequest: Hashable {
       contextSize,
       gpuLayers,
       mmprojPath,
+      imageTokenBudget,
       draftModel,
+      maxSequences,
     ]
   }
   static func == (lhs: ModelLoadRequest, rhs: ModelLoadRequest) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return deepEqualsMessages(lhs.modelPath, rhs.modelPath) && deepEqualsMessages(lhs.contextSize, rhs.contextSize) && deepEqualsMessages(lhs.gpuLayers, rhs.gpuLayers) && deepEqualsMessages(lhs.mmprojPath, rhs.mmprojPath) && deepEqualsMessages(lhs.draftModel, rhs.draftModel)
+    return deepEqualsMessages(lhs.modelPath, rhs.modelPath) && deepEqualsMessages(lhs.contextSize, rhs.contextSize) && deepEqualsMessages(lhs.gpuLayers, rhs.gpuLayers) && deepEqualsMessages(lhs.mmprojPath, rhs.mmprojPath) && deepEqualsMessages(lhs.imageTokenBudget, rhs.imageTokenBudget) && deepEqualsMessages(lhs.draftModel, rhs.draftModel) && deepEqualsMessages(lhs.maxSequences, rhs.maxSequences)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -292,7 +333,9 @@ struct ModelLoadRequest: Hashable {
     deepHashMessages(value: contextSize, hasher: &hasher)
     deepHashMessages(value: gpuLayers, hasher: &hasher)
     deepHashMessages(value: mmprojPath, hasher: &hasher)
+    deepHashMessages(value: imageTokenBudget, hasher: &hasher)
     deepHashMessages(value: draftModel, hasher: &hasher)
+    deepHashMessages(value: maxSequences, hasher: &hasher)
   }
 }
 
@@ -330,6 +373,13 @@ struct GenerationRequest: Hashable {
   /// [ModelLoadRequest.mmprojPath]; otherwise ignored. Null or empty runs a
   /// text-only generation.
   var images: [FlutterStandardTypedData]? = nil
+  /// KV-cache sequence this generation runs in. Null means sequence 0.
+  ///
+  /// Only meaningful when the session was loaded with
+  /// [ModelLoadRequest.maxSequences] > 1; each sequence keeps its own
+  /// prompt-prefix cache. Speculative decoding is bypassed for non-zero
+  /// sequences.
+  var sequenceId: Int64? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -343,6 +393,7 @@ struct GenerationRequest: Hashable {
     let seed: Int64? = nilOrValue(pigeonVar_list[6])
     let stopSequences = pigeonVar_list[7] as! [String]
     let images: [FlutterStandardTypedData]? = nilOrValue(pigeonVar_list[8])
+    let sequenceId: Int64? = nilOrValue(pigeonVar_list[9])
 
     return GenerationRequest(
       sessionId: sessionId,
@@ -353,7 +404,8 @@ struct GenerationRequest: Hashable {
       topP: topP,
       seed: seed,
       stopSequences: stopSequences,
-      images: images
+      images: images,
+      sequenceId: sequenceId
     )
   }
   func toList() -> [Any?] {
@@ -367,13 +419,14 @@ struct GenerationRequest: Hashable {
       seed,
       stopSequences,
       images,
+      sequenceId,
     ]
   }
   static func == (lhs: GenerationRequest, rhs: GenerationRequest) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return deepEqualsMessages(lhs.sessionId, rhs.sessionId) && deepEqualsMessages(lhs.prompt, rhs.prompt) && deepEqualsMessages(lhs.maxTokens, rhs.maxTokens) && deepEqualsMessages(lhs.temperature, rhs.temperature) && deepEqualsMessages(lhs.topK, rhs.topK) && deepEqualsMessages(lhs.topP, rhs.topP) && deepEqualsMessages(lhs.seed, rhs.seed) && deepEqualsMessages(lhs.stopSequences, rhs.stopSequences) && deepEqualsMessages(lhs.images, rhs.images)
+    return deepEqualsMessages(lhs.sessionId, rhs.sessionId) && deepEqualsMessages(lhs.prompt, rhs.prompt) && deepEqualsMessages(lhs.maxTokens, rhs.maxTokens) && deepEqualsMessages(lhs.temperature, rhs.temperature) && deepEqualsMessages(lhs.topK, rhs.topK) && deepEqualsMessages(lhs.topP, rhs.topP) && deepEqualsMessages(lhs.seed, rhs.seed) && deepEqualsMessages(lhs.stopSequences, rhs.stopSequences) && deepEqualsMessages(lhs.images, rhs.images) && deepEqualsMessages(lhs.sequenceId, rhs.sequenceId)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -387,6 +440,86 @@ struct GenerationRequest: Hashable {
     deepHashMessages(value: seed, hasher: &hasher)
     deepHashMessages(value: stopSequences, hasher: &hasher)
     deepHashMessages(value: images, hasher: &hasher)
+    deepHashMessages(value: sequenceId, hasher: &hasher)
+  }
+}
+
+/// Token accounting and timing for one generation run, delivered on the
+/// final [TokenEvent].
+///
+/// Generated class from Pigeon that represents data sent in messages.
+struct GenerationStats: Hashable {
+  /// Prompt tokens fed to the model (including the reused prefix).
+  var promptTokenCount: Int64
+  /// Prompt tokens served from the reused KV-cache prefix.
+  var cachedTokenCount: Int64
+  /// Tokens generated.
+  var generatedTokenCount: Int64
+  /// Why the run stopped.
+  var finishReason: FinishReason
+  /// Wall-clock time spent ingesting the prompt, in microseconds.
+  var prefillMicroseconds: Int64
+  /// Wall-clock time spent in the decode loop, in microseconds.
+  var decodeMicroseconds: Int64
+  /// Tokens proposed by the draft model across the run; null when the
+  /// session runs without speculative decoding.
+  var draftedTokenCount: Int64? = nil
+  /// Drafted tokens the main model accepted; null when the session runs
+  /// without speculative decoding.
+  var acceptedTokenCount: Int64? = nil
+
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  static func fromList(_ pigeonVar_list: [Any?]) -> GenerationStats? {
+    let promptTokenCount = pigeonVar_list[0] as! Int64
+    let cachedTokenCount = pigeonVar_list[1] as! Int64
+    let generatedTokenCount = pigeonVar_list[2] as! Int64
+    let finishReason = pigeonVar_list[3] as! FinishReason
+    let prefillMicroseconds = pigeonVar_list[4] as! Int64
+    let decodeMicroseconds = pigeonVar_list[5] as! Int64
+    let draftedTokenCount: Int64? = nilOrValue(pigeonVar_list[6])
+    let acceptedTokenCount: Int64? = nilOrValue(pigeonVar_list[7])
+
+    return GenerationStats(
+      promptTokenCount: promptTokenCount,
+      cachedTokenCount: cachedTokenCount,
+      generatedTokenCount: generatedTokenCount,
+      finishReason: finishReason,
+      prefillMicroseconds: prefillMicroseconds,
+      decodeMicroseconds: decodeMicroseconds,
+      draftedTokenCount: draftedTokenCount,
+      acceptedTokenCount: acceptedTokenCount
+    )
+  }
+  func toList() -> [Any?] {
+    return [
+      promptTokenCount,
+      cachedTokenCount,
+      generatedTokenCount,
+      finishReason,
+      prefillMicroseconds,
+      decodeMicroseconds,
+      draftedTokenCount,
+      acceptedTokenCount,
+    ]
+  }
+  static func == (lhs: GenerationStats, rhs: GenerationStats) -> Bool {
+    if Swift.type(of: lhs) != Swift.type(of: rhs) {
+      return false
+    }
+    return deepEqualsMessages(lhs.promptTokenCount, rhs.promptTokenCount) && deepEqualsMessages(lhs.cachedTokenCount, rhs.cachedTokenCount) && deepEqualsMessages(lhs.generatedTokenCount, rhs.generatedTokenCount) && deepEqualsMessages(lhs.finishReason, rhs.finishReason) && deepEqualsMessages(lhs.prefillMicroseconds, rhs.prefillMicroseconds) && deepEqualsMessages(lhs.decodeMicroseconds, rhs.decodeMicroseconds) && deepEqualsMessages(lhs.draftedTokenCount, rhs.draftedTokenCount) && deepEqualsMessages(lhs.acceptedTokenCount, rhs.acceptedTokenCount)
+  }
+
+  func hash(into hasher: inout Hasher) {
+    hasher.combine("GenerationStats")
+    deepHashMessages(value: promptTokenCount, hasher: &hasher)
+    deepHashMessages(value: cachedTokenCount, hasher: &hasher)
+    deepHashMessages(value: generatedTokenCount, hasher: &hasher)
+    deepHashMessages(value: finishReason, hasher: &hasher)
+    deepHashMessages(value: prefillMicroseconds, hasher: &hasher)
+    deepHashMessages(value: decodeMicroseconds, hasher: &hasher)
+    deepHashMessages(value: draftedTokenCount, hasher: &hasher)
+    deepHashMessages(value: acceptedTokenCount, hasher: &hasher)
   }
 }
 
@@ -401,13 +534,9 @@ struct TokenEvent: Hashable {
   var text: String? = nil
   var done: Bool
   var error: String? = nil
-  /// Number of prompt tokens fed to the model, set on the `done` event.
-  var promptTokenCount: Int64? = nil
-  /// Prompt tokens served from the reused KV-cache prefix, set on the
-  /// `done` event.
-  var cachedTokenCount: Int64? = nil
-  /// Number of tokens generated, set on the `done` event.
-  var generatedTokenCount: Int64? = nil
+  /// Accounting for the completed run, set on the `done` event (absent when
+  /// [error] is set).
+  var stats: GenerationStats? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -416,18 +545,14 @@ struct TokenEvent: Hashable {
     let text: String? = nilOrValue(pigeonVar_list[1])
     let done = pigeonVar_list[2] as! Bool
     let error: String? = nilOrValue(pigeonVar_list[3])
-    let promptTokenCount: Int64? = nilOrValue(pigeonVar_list[4])
-    let cachedTokenCount: Int64? = nilOrValue(pigeonVar_list[5])
-    let generatedTokenCount: Int64? = nilOrValue(pigeonVar_list[6])
+    let stats: GenerationStats? = nilOrValue(pigeonVar_list[4])
 
     return TokenEvent(
       sessionId: sessionId,
       text: text,
       done: done,
       error: error,
-      promptTokenCount: promptTokenCount,
-      cachedTokenCount: cachedTokenCount,
-      generatedTokenCount: generatedTokenCount
+      stats: stats
     )
   }
   func toList() -> [Any?] {
@@ -436,16 +561,14 @@ struct TokenEvent: Hashable {
       text,
       done,
       error,
-      promptTokenCount,
-      cachedTokenCount,
-      generatedTokenCount,
+      stats,
     ]
   }
   static func == (lhs: TokenEvent, rhs: TokenEvent) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return deepEqualsMessages(lhs.sessionId, rhs.sessionId) && deepEqualsMessages(lhs.text, rhs.text) && deepEqualsMessages(lhs.done, rhs.done) && deepEqualsMessages(lhs.error, rhs.error) && deepEqualsMessages(lhs.promptTokenCount, rhs.promptTokenCount) && deepEqualsMessages(lhs.cachedTokenCount, rhs.cachedTokenCount) && deepEqualsMessages(lhs.generatedTokenCount, rhs.generatedTokenCount)
+    return deepEqualsMessages(lhs.sessionId, rhs.sessionId) && deepEqualsMessages(lhs.text, rhs.text) && deepEqualsMessages(lhs.done, rhs.done) && deepEqualsMessages(lhs.error, rhs.error) && deepEqualsMessages(lhs.stats, rhs.stats)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -454,9 +577,48 @@ struct TokenEvent: Hashable {
     deepHashMessages(value: text, hasher: &hasher)
     deepHashMessages(value: done, hasher: &hasher)
     deepHashMessages(value: error, hasher: &hasher)
-    deepHashMessages(value: promptTokenCount, hasher: &hasher)
-    deepHashMessages(value: cachedTokenCount, hasher: &hasher)
-    deepHashMessages(value: generatedTokenCount, hasher: &hasher)
+    deepHashMessages(value: stats, hasher: &hasher)
+  }
+}
+
+/// Result of [LlamaHostApi.stashSessionState].
+///
+/// Generated class from Pigeon that represents data sent in messages.
+struct StashResult: Hashable {
+  /// Tokens the stashed state covers (`0` = nothing was stashed).
+  var tokens: Int64
+  /// Size of the stashed blob in bytes (counts against process memory
+  /// until dropped or the session is disposed).
+  var bytes: Int64
+
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  static func fromList(_ pigeonVar_list: [Any?]) -> StashResult? {
+    let tokens = pigeonVar_list[0] as! Int64
+    let bytes = pigeonVar_list[1] as! Int64
+
+    return StashResult(
+      tokens: tokens,
+      bytes: bytes
+    )
+  }
+  func toList() -> [Any?] {
+    return [
+      tokens,
+      bytes,
+    ]
+  }
+  static func == (lhs: StashResult, rhs: StashResult) -> Bool {
+    if Swift.type(of: lhs) != Swift.type(of: rhs) {
+      return false
+    }
+    return deepEqualsMessages(lhs.tokens, rhs.tokens) && deepEqualsMessages(lhs.bytes, rhs.bytes)
+  }
+
+  func hash(into hasher: inout Hasher) {
+    hasher.combine("StashResult")
+    deepHashMessages(value: tokens, hasher: &hasher)
+    deepHashMessages(value: bytes, hasher: &hasher)
   }
 }
 
@@ -464,13 +626,23 @@ private class MessagesPigeonCodecReader: FlutterStandardReader {
   override func readValue(ofType type: UInt8) -> Any? {
     switch type {
     case 129:
-      return DraftModelOptions.fromList(self.readValue() as! [Any?])
+      let enumResultAsInt: Int? = nilOrValue(self.readValue() as! Int?)
+      if let enumResultAsInt = enumResultAsInt {
+        return FinishReason(rawValue: enumResultAsInt)
+      }
+      return nil
     case 130:
-      return ModelLoadRequest.fromList(self.readValue() as! [Any?])
+      return DraftModelOptions.fromList(self.readValue() as! [Any?])
     case 131:
-      return GenerationRequest.fromList(self.readValue() as! [Any?])
+      return ModelLoadRequest.fromList(self.readValue() as! [Any?])
     case 132:
+      return GenerationRequest.fromList(self.readValue() as! [Any?])
+    case 133:
+      return GenerationStats.fromList(self.readValue() as! [Any?])
+    case 134:
       return TokenEvent.fromList(self.readValue() as! [Any?])
+    case 135:
+      return StashResult.fromList(self.readValue() as! [Any?])
     default:
       return super.readValue(ofType: type)
     }
@@ -479,17 +651,26 @@ private class MessagesPigeonCodecReader: FlutterStandardReader {
 
 private class MessagesPigeonCodecWriter: FlutterStandardWriter {
   override func writeValue(_ value: Any) {
-    if let value = value as? DraftModelOptions {
+    if let value = value as? FinishReason {
       super.writeByte(129)
-      super.writeValue(value.toList())
-    } else if let value = value as? ModelLoadRequest {
+      super.writeValue(value.rawValue)
+    } else if let value = value as? DraftModelOptions {
       super.writeByte(130)
       super.writeValue(value.toList())
-    } else if let value = value as? GenerationRequest {
+    } else if let value = value as? ModelLoadRequest {
       super.writeByte(131)
       super.writeValue(value.toList())
-    } else if let value = value as? TokenEvent {
+    } else if let value = value as? GenerationRequest {
       super.writeByte(132)
+      super.writeValue(value.toList())
+    } else if let value = value as? GenerationStats {
+      super.writeByte(133)
+      super.writeValue(value.toList())
+    } else if let value = value as? TokenEvent {
+      super.writeByte(134)
+      super.writeValue(value.toList())
+    } else if let value = value as? StashResult {
+      super.writeByte(135)
       super.writeValue(value.toList())
     } else {
       super.writeValue(value)
@@ -524,21 +705,62 @@ protocol LlamaHostApi {
   func startGeneration(request: GenerationRequest) throws
   /// Requests cancellation of an in-flight generation for [sessionId].
   func cancelGeneration(sessionId: Int64) throws
-  /// Saves the session's KV-cache state (and its token ledger) to [path].
+  /// Saves one sequence's KV-cache state (and its token ledger) to [path].
   ///
-  /// Returns the number of tokens covered by the snapshot: positive on
-  /// success, `0` when the session holds no reusable cache (no file is
-  /// written). Runs on the session's serial queue, so it cannot interleave
-  /// with generation.
-  func saveSessionState(sessionId: Int64, path: String, completion: @escaping (Result<Int64, Error>) -> Void)
-  /// Restores KV-cache state previously written by [saveSessionState].
+  /// [sequenceId] null means sequence 0. Returns the number of tokens
+  /// covered by the snapshot: positive on success, `0` when the sequence
+  /// holds no reusable cache (no file is written). Runs on the session's
+  /// serial queue, so it cannot interleave with generation.
+  func saveSessionState(sessionId: Int64, path: String, sequenceId: Int64?, completion: @escaping (Result<Int64, Error>) -> Void)
+  /// Restores KV-cache state previously written by [saveSessionState] into
+  /// [sequenceId] (null = sequence 0).
   ///
-  /// Replaces the session's current cache contents. Returns the number of
+  /// Replaces that sequence's current cache contents. Returns the number of
   /// tokens restored. Fails (throws) when the file is missing, corrupt, or
-  /// was written by an incompatible model — the session is left with an
+  /// was written by an incompatible model — the sequence is left with an
   /// empty cache in that case, so the next generation simply prefills from
   /// scratch.
-  func loadSessionState(sessionId: Int64, path: String, completion: @escaping (Result<Int64, Error>) -> Void)
+  func loadSessionState(sessionId: Int64, path: String, sequenceId: Int64?, completion: @escaping (Result<Int64, Error>) -> Void)
+  /// Measures the byte size of one sequence's current state (KV cache plus
+  /// bookkeeping) without writing it anywhere.
+  ///
+  /// This is the exact size [saveSessionState] would write for the current
+  /// cache, so orchestrating callers can budget memory or disk before
+  /// snapshotting. Runs on the session's serial queue, so it cannot
+  /// interleave with generation.
+  func getSessionStateSize(sessionId: Int64, sequenceId: Int64?, completion: @escaping (Result<Int64, Error>) -> Void)
+  /// Copies one sequence's KV state into an in-memory, native-side stash
+  /// under [key], without touching the sequence itself.
+  ///
+  /// The blob never crosses the platform channel — restoring later is a
+  /// RAM-to-RAM copy, far faster than the file path. The stash lives and
+  /// dies with the session (disposed with it). An existing entry under
+  /// [key] is replaced. Returns zero counts when the sequence holds no
+  /// reusable cache (nothing is stashed).
+  func stashSessionState(sessionId: Int64, sequenceId: Int64, key: String, completion: @escaping (Result<StashResult, Error>) -> Void)
+  /// Restores stashed state saved under [key] into [sequenceId], replacing
+  /// that sequence's current cache. The stash entry is kept (drop it
+  /// explicitly with [dropStashedState]).
+  ///
+  /// Returns the number of tokens restored; fails (throws) when [key] has
+  /// no entry or the copy fails, leaving the sequence's cache empty.
+  func restoreStashedState(sessionId: Int64, sequenceId: Int64, key: String, completion: @escaping (Result<Int64, Error>) -> Void)
+  /// Removes the stash entry under [key], freeing its memory. Returns the
+  /// number of bytes freed (`0` when no entry existed).
+  func dropStashedState(sessionId: Int64, key: String, completion: @escaping (Result<Int64, Error>) -> Void)
+  /// Erases one sequence's KV cache and prompt ledger. Queued behind any
+  /// in-flight generation like every other session operation.
+  func clearSequence(sessionId: Int64, sequenceId: Int64, completion: @escaping (Result<Void, Error>) -> Void)
+  /// Changes the per-image vision token budget for subsequent image turns
+  /// (see [ModelLoadRequest.imageTokenBudget]); null restores the model's
+  /// metadata default.
+  ///
+  /// The mtmd context is freed so the next image turn re-creates it with
+  /// the new budget — a projector reload from disk, while the LLM context
+  /// and KV caches stay untouched. Fails when the budget exceeds the
+  /// micro-batch size fixed at load (`n_ubatch`); raising it beyond that
+  /// requires reloading the model.
+  func setImageTokenBudget(sessionId: Int64, imageTokenBudget: Int64?, completion: @escaping (Result<Void, Error>) -> Void)
   /// Frees the model/context associated with [sessionId].
   func disposeSession(sessionId: Int64) throws
 }
@@ -599,19 +821,20 @@ class LlamaHostApiSetup {
     } else {
       cancelGenerationChannel.setMessageHandler(nil)
     }
-    /// Saves the session's KV-cache state (and its token ledger) to [path].
+    /// Saves one sequence's KV-cache state (and its token ledger) to [path].
     ///
-    /// Returns the number of tokens covered by the snapshot: positive on
-    /// success, `0` when the session holds no reusable cache (no file is
-    /// written). Runs on the session's serial queue, so it cannot interleave
-    /// with generation.
+    /// [sequenceId] null means sequence 0. Returns the number of tokens
+    /// covered by the snapshot: positive on success, `0` when the sequence
+    /// holds no reusable cache (no file is written). Runs on the session's
+    /// serial queue, so it cannot interleave with generation.
     let saveSessionStateChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.saveSessionState\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       saveSessionStateChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
         let sessionIdArg = args[0] as! Int64
         let pathArg = args[1] as! String
-        api.saveSessionState(sessionId: sessionIdArg, path: pathArg) { result in
+        let sequenceIdArg: Int64? = nilOrValue(args[2])
+        api.saveSessionState(sessionId: sessionIdArg, path: pathArg, sequenceId: sequenceIdArg) { result in
           switch result {
           case .success(let res):
             reply(wrapResult(res))
@@ -623,11 +846,12 @@ class LlamaHostApiSetup {
     } else {
       saveSessionStateChannel.setMessageHandler(nil)
     }
-    /// Restores KV-cache state previously written by [saveSessionState].
+    /// Restores KV-cache state previously written by [saveSessionState] into
+    /// [sequenceId] (null = sequence 0).
     ///
-    /// Replaces the session's current cache contents. Returns the number of
+    /// Replaces that sequence's current cache contents. Returns the number of
     /// tokens restored. Fails (throws) when the file is missing, corrupt, or
-    /// was written by an incompatible model — the session is left with an
+    /// was written by an incompatible model — the sequence is left with an
     /// empty cache in that case, so the next generation simply prefills from
     /// scratch.
     let loadSessionStateChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.loadSessionState\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
@@ -636,7 +860,8 @@ class LlamaHostApiSetup {
         let args = message as! [Any?]
         let sessionIdArg = args[0] as! Int64
         let pathArg = args[1] as! String
-        api.loadSessionState(sessionId: sessionIdArg, path: pathArg) { result in
+        let sequenceIdArg: Int64? = nilOrValue(args[2])
+        api.loadSessionState(sessionId: sessionIdArg, path: pathArg, sequenceId: sequenceIdArg) { result in
           switch result {
           case .success(let res):
             reply(wrapResult(res))
@@ -647,6 +872,150 @@ class LlamaHostApiSetup {
       }
     } else {
       loadSessionStateChannel.setMessageHandler(nil)
+    }
+    /// Measures the byte size of one sequence's current state (KV cache plus
+    /// bookkeeping) without writing it anywhere.
+    ///
+    /// This is the exact size [saveSessionState] would write for the current
+    /// cache, so orchestrating callers can budget memory or disk before
+    /// snapshotting. Runs on the session's serial queue, so it cannot
+    /// interleave with generation.
+    let getSessionStateSizeChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.getSessionStateSize\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      getSessionStateSizeChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let sessionIdArg = args[0] as! Int64
+        let sequenceIdArg: Int64? = nilOrValue(args[1])
+        api.getSessionStateSize(sessionId: sessionIdArg, sequenceId: sequenceIdArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      getSessionStateSizeChannel.setMessageHandler(nil)
+    }
+    /// Copies one sequence's KV state into an in-memory, native-side stash
+    /// under [key], without touching the sequence itself.
+    ///
+    /// The blob never crosses the platform channel — restoring later is a
+    /// RAM-to-RAM copy, far faster than the file path. The stash lives and
+    /// dies with the session (disposed with it). An existing entry under
+    /// [key] is replaced. Returns zero counts when the sequence holds no
+    /// reusable cache (nothing is stashed).
+    let stashSessionStateChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.stashSessionState\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      stashSessionStateChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let sessionIdArg = args[0] as! Int64
+        let sequenceIdArg = args[1] as! Int64
+        let keyArg = args[2] as! String
+        api.stashSessionState(sessionId: sessionIdArg, sequenceId: sequenceIdArg, key: keyArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      stashSessionStateChannel.setMessageHandler(nil)
+    }
+    /// Restores stashed state saved under [key] into [sequenceId], replacing
+    /// that sequence's current cache. The stash entry is kept (drop it
+    /// explicitly with [dropStashedState]).
+    ///
+    /// Returns the number of tokens restored; fails (throws) when [key] has
+    /// no entry or the copy fails, leaving the sequence's cache empty.
+    let restoreStashedStateChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.restoreStashedState\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      restoreStashedStateChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let sessionIdArg = args[0] as! Int64
+        let sequenceIdArg = args[1] as! Int64
+        let keyArg = args[2] as! String
+        api.restoreStashedState(sessionId: sessionIdArg, sequenceId: sequenceIdArg, key: keyArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      restoreStashedStateChannel.setMessageHandler(nil)
+    }
+    /// Removes the stash entry under [key], freeing its memory. Returns the
+    /// number of bytes freed (`0` when no entry existed).
+    let dropStashedStateChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.dropStashedState\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      dropStashedStateChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let sessionIdArg = args[0] as! Int64
+        let keyArg = args[1] as! String
+        api.dropStashedState(sessionId: sessionIdArg, key: keyArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      dropStashedStateChannel.setMessageHandler(nil)
+    }
+    /// Erases one sequence's KV cache and prompt ledger. Queued behind any
+    /// in-flight generation like every other session operation.
+    let clearSequenceChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.clearSequence\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      clearSequenceChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let sessionIdArg = args[0] as! Int64
+        let sequenceIdArg = args[1] as! Int64
+        api.clearSequence(sessionId: sessionIdArg, sequenceId: sequenceIdArg) { result in
+          switch result {
+          case .success:
+            reply(wrapResult(nil))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      clearSequenceChannel.setMessageHandler(nil)
+    }
+    /// Changes the per-image vision token budget for subsequent image turns
+    /// (see [ModelLoadRequest.imageTokenBudget]); null restores the model's
+    /// metadata default.
+    ///
+    /// The mtmd context is freed so the next image turn re-creates it with
+    /// the new budget — a projector reload from disk, while the LLM context
+    /// and KV caches stay untouched. Fails when the budget exceeds the
+    /// micro-batch size fixed at load (`n_ubatch`); raising it beyond that
+    /// requires reloading the model.
+    let setImageTokenBudgetChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.setImageTokenBudget\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      setImageTokenBudgetChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let sessionIdArg = args[0] as! Int64
+        let imageTokenBudgetArg: Int64? = nilOrValue(args[1])
+        api.setImageTokenBudget(sessionId: sessionIdArg, imageTokenBudget: imageTokenBudgetArg) { result in
+          switch result {
+          case .success:
+            reply(wrapResult(nil))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      setImageTokenBudgetChannel.setMessageHandler(nil)
     }
     /// Frees the model/context associated with [sessionId].
     let disposeSessionChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.llama_flutter.LlamaHostApi.disposeSession\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)

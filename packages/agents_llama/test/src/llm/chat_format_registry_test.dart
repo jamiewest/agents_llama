@@ -72,4 +72,28 @@ void main() {
       );
     });
   });
+
+  group('registerChatFormat', () {
+    test('registered formats resolve and appear in the supported names', () {
+      const custom = ChatmlChatFormat();
+      registerChatFormat('my-new-family', custom);
+
+      expect(resolveChatFormat('my-new-family'), same(custom));
+      expect(supportedChatFormatNames, contains('my-new-family'));
+    });
+
+    test('a registered format overrides a built-in of the same name', () {
+      const replacement = ChatmlChatFormat();
+      registerChatFormat('mistral', replacement);
+
+      expect(resolveChatFormat('mistral'), same(replacement));
+    });
+
+    test('rejects an empty name', () {
+      expect(
+        () => registerChatFormat('  ', const ChatmlChatFormat()),
+        throwsArgumentError,
+      );
+    });
+  });
 }

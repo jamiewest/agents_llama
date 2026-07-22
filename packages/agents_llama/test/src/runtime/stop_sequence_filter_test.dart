@@ -35,5 +35,25 @@ void main() {
 
       expect(values, 'hello ');
     });
+
+    test('invokes onStop when a stop sequence ends the stream', () async {
+      var stopped = 0;
+      await StopSequenceFilter(
+        const <String>['<stop>'],
+        onStop: () => stopped++,
+      ).bind(Stream.fromIterable(<String>['hello<stop>tail'])).drain<void>();
+
+      expect(stopped, 1);
+    });
+
+    test('does not invoke onStop when the stream ends naturally', () async {
+      var stopped = 0;
+      await StopSequenceFilter(
+        const <String>['<stop>'],
+        onStop: () => stopped++,
+      ).bind(Stream.fromIterable(<String>['hello'])).drain<void>();
+
+      expect(stopped, 0);
+    });
   });
 }

@@ -6,17 +6,10 @@
 import Foundation
 import llama
 
-/// Token accounting for a completed generation run.
-struct GenerationStats {
-  /// Prompt tokens fed to the model (including the reused prefix).
-  let promptTokenCount: Int
-  /// Prompt tokens served from the reused KV-cache prefix.
-  let cachedTokenCount: Int
-  /// Tokens generated.
-  let generatedTokenCount: Int
-}
-
 /// Outcome callbacks for a single generation run.
+///
+/// `onDone` receives the Pigeon `GenerationStats` (Messages.g.swift) so the
+/// counts, finish reason, and timings cross the bridge unchanged.
 struct GenerationCallbacks {
   let onToken: (String) -> Void
   let onDone: (GenerationStats) -> Void
@@ -38,6 +31,11 @@ struct GenerationError: Error {
 /// `print` output can sit unflushed and be lost if the process aborts.
 private func logNative(_ message: String) {
   fputs("[llama_flutter] \(message)\n", stderr)
+}
+
+/// Microseconds elapsed since `start`, for the stats reported to Dart.
+private func microsecondsSince(_ start: DispatchTime) -> Int64 {
+  Int64((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000)
 }
 
 /// Returns a regex matching every tensor in the GGUF at `modelPath` whose
@@ -141,6 +139,10 @@ final class LlamaSession {
   /// cannot accept image input.
   private let mmprojPath: String?
   private let mtmdUseGpu: Bool
+  /// Per-image vision-encoder token budget (mtmd image_min/max_tokens), or
+  /// nil to keep the projector's metadata default. Mutable via
+  /// `setImageTokenBudget`; only touched on `queue` after init.
+  private var imageTokenBudget: Int32?
   /// Drafter model/context, non-nil when the session was loaded with a
   /// `DraftModelOptions`, enabling speculative decoding for text generations.
   private let draft: DraftModel?
@@ -149,11 +151,29 @@ final class LlamaSession {
   /// the KV cache can be rewound when reusing a prompt prefix.
   private let nSwa: Int32
 
-  /// Tokens known to occupy KV positions `[0, count)` of the main context
-  /// (and, when speculation ran, the draft context) after the last cleanly
-  /// finished generation. Empty means the caches hold nothing reusable and
+  /// Per-sequence ledgers of the tokens known to occupy KV positions
+  /// `[0, count)` of the main context (and, for sequence 0 when speculation
+  /// ran, the draft context) after the last cleanly finished generation. A
+  /// missing/empty entry means that sequence holds nothing reusable and
   /// must be cleared before the next decode. Only touched on `queue`.
-  private var cachedTokens: [llama_token] = []
+  private var cachedTokensBySeq: [llama_seq_id: [llama_token]] = [:]
+
+  /// Sequence-0 view of the ledger, kept because the speculative decoding
+  /// paths (standalone and MTP) are sequence-0 only.
+  private var cachedTokens: [llama_token] {
+    get { cachedTokensBySeq[0] ?? [] }
+    set { cachedTokensBySeq[0] = newValue }
+  }
+
+  /// In-memory KV-state stash (`llama_state_seq_get_data` blobs plus token
+  /// ledgers), keyed by caller-chosen names. Lives and dies with the
+  /// session. Only touched on `queue`.
+  private var stash: [String: StashEntry] = [:]
+
+  private struct StashEntry {
+    let tokens: [llama_token]
+    let data: [UInt8]
+  }
 
   /// True when the standalone drafter's context no longer mirrors
   /// `cachedTokens` (set by `loadState`, which only restores the target).
@@ -165,11 +185,16 @@ final class LlamaSession {
 
   /// Set from any thread to abort an in-flight generation.
   private var cancelled = false
+  /// Set by `dispose()` so generations still queued behind it bail out
+  /// instead of resetting the cancel flag and running against a session
+  /// whose pointers are about to be freed.
+  private var disposed = false
   private let lock = NSLock()
 
   private init(
     model: OpaquePointer, context: OpaquePointer, mmprojPath: String?,
-    mtmdUseGpu: Bool, draft: DraftModel?, sessionId: Int64
+    mtmdUseGpu: Bool, imageTokenBudget: Int32?, draft: DraftModel?,
+    sessionId: Int64
   ) {
     self.model = model
     self.context = context
@@ -177,6 +202,7 @@ final class LlamaSession {
     self.nSwa = llama_model_n_swa(model)
     self.mmprojPath = mmprojPath
     self.mtmdUseGpu = mtmdUseGpu
+    self.imageTokenBudget = imageTokenBudget
     self.draft = draft
     self.queue = DispatchQueue(label: "dev.llama_flutter.session.\(sessionId)")
   }
@@ -197,12 +223,17 @@ final class LlamaSession {
     // n_batch regardless) while inflating n_batch-sized output buffers — the
     // unmasked nextn buffer the MTP drafter path enables is n_batch × n_embd
     // floats (~170 MB at a 16k n_batch, ~20 MB at 2048).
-    ctxParams.n_batch = UInt32(min(request.contextSize, 2048))
+    // Floored at the image token budget: vision encoders with non-causal
+    // attention (Gemma) need the whole image chunk inside one ubatch, or
+    // llama_decode trips "non-causal attention requires n_ubatch >= n_tokens".
+    let physicalBatch = max(
+      min(request.contextSize, 2048), request.imageTokenBudget ?? 0)
+    ctxParams.n_batch = UInt32(physicalBatch)
     // Larger physical batches speed up prefill (default 512); threads matter
     // wherever ops run on CPU — gpuLayers 0 (iOS simulator) and the
     // ternary-quant tensors pinned to CPU buffers at load. P-cores only: see
     // performanceCoreCount.
-    ctxParams.n_ubatch = UInt32(min(request.contextSize, 2048))
+    ctxParams.n_ubatch = UInt32(physicalBatch)
     let threads = performanceCoreCount()
     ctxParams.n_threads = threads
     ctxParams.n_threads_batch = threads
@@ -212,7 +243,11 @@ final class LlamaSession {
     // and n_outputs_max defaults to n_batch — ~2 GB of Metal compute buffer
     // at Gemma's 262k vocab. Upstream's server caps it the same way.
     let draftBudget = Int(request.draftModel.map { min(max($0.maxDraftTokens, 0), 64) } ?? 0)
-    ctxParams.n_outputs_max = UInt32(1 + draftBudget)
+    // Floor of maxSequences: the context constructor pre-reserves one
+    // output row per sequence and output_reserve asserts
+    // n_outputs_max >= n_seq_max (a few MB per row at a 262k vocab).
+    let maxSequences = max(Int(request.maxSequences ?? 1), 1)
+    ctxParams.n_outputs_max = UInt32(max(1 + draftBudget, maxSequences))
     // Rollback snapshots for recurrent/hybrid models (e.g. LFM2's conv
     // layers), whose state cannot be partially erased otherwise:
     // llama_memory_seq_rm on them succeeds only for trailing removals of at
@@ -222,7 +257,12 @@ final class LlamaSession {
     // falls back to a full-prompt re-decode every turn. Mirrors upstream's
     // need_n_rs_seq() (= draft n_max) plus a floor of 1 for the prefix-reuse
     // trim; pure-attention models (Gemma) clamp it back to 0 internally.
-    ctxParams.n_rs_seq = UInt32(max(draftBudget, 1))
+    // Multiple independent KV sequences (one per agent/conversation). The
+    // draft is dropped for multi-sequence sessions: the speculative paths
+    // are sequence-0 only and their buffer/rollback sizing has never been
+    // exercised against a partitioned KV cache.
+    ctxParams.n_seq_max = UInt32(maxSequences)
+    ctxParams.n_rs_seq = UInt32(max(draftBudget, 1) * maxSequences)
 
     guard let context = llama_init_from_model(model, ctxParams) else {
       llama_model_free(model)
@@ -240,7 +280,11 @@ final class LlamaSession {
     // of aborting: the drafter is purely a speed optimization and must not
     // take the main model down with it.
     var draft: DraftModel?
-    if let options = request.draftModel {
+    if request.draftModel != nil, maxSequences > 1 {
+      logNative(
+        "draft model ignored: speculative decoding is sequence-0 only and "
+          + "this session was loaded with maxSequences=\(maxSequences)")
+    } else if let options = request.draftModel {
       draft = DraftModel.load(
         options: options, contextSize: Int(request.contextSize),
         mainModel: model, mainContext: context)
@@ -263,8 +307,9 @@ final class LlamaSession {
 
     return LlamaSession(
       model: model, context: context, mmprojPath: request.mmprojPath,
-      mtmdUseGpu: request.gpuLayers != 0, draft: draft,
-      sessionId: sessionId)
+      mtmdUseGpu: request.gpuLayers != 0,
+      imageTokenBudget: request.imageTokenBudget.map { Int32($0) },
+      draft: draft, sessionId: sessionId)
   }
 
   /// Returns the mtmd context, creating it from the projector on first use.
@@ -277,6 +322,12 @@ final class LlamaSession {
     guard let mmprojPath else { return nil }
     var mtmdParams = mtmd_context_params_default()
     mtmdParams.use_gpu = mtmdUseGpu
+    if let imageTokenBudget {
+      // Pin the dynamic-resolution budget to one value (Gemma accepts 70,
+      // 140, 280, 560, or 1120); load() already floored n_ubatch at it.
+      mtmdParams.image_min_tokens = imageTokenBudget
+      mtmdParams.image_max_tokens = imageTokenBudget
+    }
     mtmd = mmprojPath.withCString { cMmproj in
       mtmd_init_from_file(cMmproj, model, mtmdParams)
     }
@@ -284,6 +335,49 @@ final class LlamaSession {
       logNative("mmproj projector failed to load: \(mmprojPath)")
     }
     return mtmd
+  }
+
+  /// Changes the per-image vision token budget for subsequent image turns;
+  /// nil restores the projector's metadata default.
+  ///
+  /// Frees the mtmd context so the next image turn re-creates it with the
+  /// new budget (`ensureMtmd` reloads the projector from disk); the LLM
+  /// context and every KV cache are untouched. Queue placement serializes
+  /// this behind any in-flight generation. The budget cannot exceed the
+  /// `n_ubatch` fixed at load: the vision encoder's non-causal image chunk
+  /// must fit one micro-batch, and growing that requires a model reload.
+  ///
+  /// Completion runs on the session queue with an error message, or nil on
+  /// success.
+  func setImageTokenBudget(_ budget: Int64?, completion: @escaping (String?) -> Void) {
+    queue.async { [self] in
+      lock.lock()
+      let disposed = self.disposed
+      lock.unlock()
+      if disposed {
+        completion("session is disposed")
+        return
+      }
+      let ubatch = Int64(llama_n_ubatch(context))
+      if let budget, budget < 1 || budget > ubatch {
+        completion(
+          "imageTokenBudget \(budget) is outside [1, \(ubatch)]; n_ubatch is "
+            + "fixed at load, so a larger budget needs the model reloaded "
+            + "with that imageTokenBudget")
+        return
+      }
+      let newBudget = budget.map { Int32($0) }
+      guard newBudget != imageTokenBudget else {
+        completion(nil)
+        return
+      }
+      imageTokenBudget = newBudget
+      if let mtmd {
+        mtmd_free(mtmd)
+        self.mtmd = nil
+      }
+      completion(nil)
+    }
   }
 
   func cancel() {
@@ -304,24 +398,28 @@ final class LlamaSession {
   /// a positive count on success, `0` when there is nothing cached (no file
   /// is written). Queue placement means a snapshot requested between
   /// generations captures the finished turn, never a partial one.
-  func saveState(toPath path: String, completion: @escaping (Int64, String?) -> Void) {
+  func saveState(
+    toPath path: String, sequenceId seq: llama_seq_id,
+    completion: @escaping (Int64, String?) -> Void
+  ) {
     queue.async { [weak self] in
       guard let self else { return }
-      let tokens = self.cachedTokens
+      let tokens = self.cachedTokensBySeq[seq] ?? []
       guard !tokens.isEmpty else {
         completion(0, nil)
         return
       }
       let written = tokens.withUnsafeBufferPointer { buffer in
         llama_state_seq_save_file(
-          self.context, path, 0, buffer.baseAddress, buffer.count)
+          self.context, path, seq, buffer.baseAddress, buffer.count)
       }
       guard written > 0 else {
         completion(-1, "Failed to save session state to \(path)")
         return
       }
       logNative(
-        "saved KV state: \(tokens.count) tokens, \(written) bytes -> \(path)")
+        "saved KV state (seq \(seq)): \(tokens.count) tokens, "
+          + "\(written) bytes -> \(path)")
       completion(Int64(tokens.count), nil)
     }
   }
@@ -331,30 +429,170 @@ final class LlamaSession {
   /// The current cache is cleared first, so on any failure (missing file,
   /// incompatible model, corrupt data) the session degrades to an empty
   /// cache and the next generation prefills from scratch.
-  func loadState(fromPath path: String, completion: @escaping (Int64, String?) -> Void) {
+  func loadState(
+    fromPath path: String, sequenceId seq: llama_seq_id,
+    completion: @escaping (Int64, String?) -> Void
+  ) {
     queue.async { [weak self] in
       guard let self else { return }
-      self.cachedTokens = []
-      llama_memory_clear(llama_get_memory(self.context), true)
+      self.cachedTokensBySeq[seq] = []
+      self.eraseSequence(seq, in: self.context)
       // A restored target cache says nothing about the standalone drafter's
       // context; force the next speculative run to re-feed it the prompt.
-      self.draftCacheStale = true
+      if seq == 0 { self.draftCacheStale = true }
 
-      let capacity = Int(llama_n_ctx(self.context))
+      let capacity = Int(llama_n_ctx_seq(self.context))
       var tokens = [llama_token](repeating: 0, count: capacity)
       var count = 0
       let read = tokens.withUnsafeMutableBufferPointer { buffer in
         llama_state_seq_load_file(
-          self.context, path, 0, buffer.baseAddress, capacity, &count)
+          self.context, path, seq, buffer.baseAddress, capacity, &count)
       }
       guard read > 0, count > 0 else {
-        llama_memory_clear(llama_get_memory(self.context), true)
+        self.eraseSequence(seq, in: self.context)
         completion(-1, "Failed to restore session state from \(path)")
         return
       }
-      self.cachedTokens = Array(tokens.prefix(count))
-      logNative("restored KV state: \(count) tokens from \(path)")
+      self.cachedTokensBySeq[seq] = Array(tokens.prefix(count))
+      logNative("restored KV state (seq \(seq)): \(count) tokens from \(path)")
       completion(Int64(count), nil)
+    }
+  }
+
+  /// Measures the byte size of the current single-sequence state (KV cache
+  /// plus bookkeeping) without writing it anywhere — the exact size
+  /// `saveState` would produce for the current cache.
+  ///
+  /// Completion runs on the session queue with `(sizeBytes, error)`. Queue
+  /// placement means a measurement requested between generations sizes the
+  /// finished turn, never a partial one.
+  func stateSize(
+    sequenceId seq: llama_seq_id,
+    completion: @escaping (Int64, String?) -> Void
+  ) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      guard !(self.cachedTokensBySeq[seq] ?? []).isEmpty else {
+        completion(0, nil)
+        return
+      }
+      let size = llama_state_seq_get_size(self.context, seq)
+      completion(Int64(size), nil)
+    }
+  }
+
+  /// Copies one sequence's KV state into the in-memory stash under `key`
+  /// (replacing any existing entry) without touching the sequence itself.
+  ///
+  /// Completion runs on the session queue with `(tokens, bytes, error)`;
+  /// `(0, 0, nil)` means the sequence held nothing reusable and nothing was
+  /// stashed. Restoring later is a RAM-to-RAM copy — no disk, no channel.
+  func stashState(
+    sequenceId seq: llama_seq_id, key: String,
+    completion: @escaping (Int64, Int64, String?) -> Void
+  ) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      let tokens = self.cachedTokensBySeq[seq] ?? []
+      guard !tokens.isEmpty else {
+        completion(0, 0, nil)
+        return
+      }
+      let size = llama_state_seq_get_size(self.context, seq)
+      guard size > 0 else {
+        completion(-1, 0, "Failed to size sequence \(seq) state")
+        return
+      }
+      var data = [UInt8](repeating: 0, count: size)
+      let written = data.withUnsafeMutableBufferPointer { buffer in
+        llama_state_seq_get_data(self.context, buffer.baseAddress, size, seq)
+      }
+      guard written > 0 else {
+        completion(-1, 0, "Failed to copy sequence \(seq) state")
+        return
+      }
+      if written < size { data.removeLast(size - written) }
+      self.stash[key] = StashEntry(tokens: tokens, data: data)
+      logNative(
+        "stashed KV state '\(key)' (seq \(seq)): \(tokens.count) tokens, "
+          + "\(written) bytes")
+      completion(Int64(tokens.count), Int64(written), nil)
+    }
+  }
+
+  /// Restores the stash entry under `key` into `seq`, replacing that
+  /// sequence's cache. The entry is kept until dropped explicitly.
+  ///
+  /// Completion runs on the session queue with `(tokens, error)`; on any
+  /// failure the sequence is left empty so the next generation prefills.
+  func restoreStashedState(
+    sequenceId seq: llama_seq_id, key: String,
+    completion: @escaping (Int64, String?) -> Void
+  ) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      guard let entry = self.stash[key] else {
+        completion(-1, "No stashed state under '\(key)'")
+        return
+      }
+      self.cachedTokensBySeq[seq] = []
+      self.eraseSequence(seq, in: self.context)
+      if seq == 0 { self.draftCacheStale = true }
+      let read = entry.data.withUnsafeBufferPointer { buffer in
+        llama_state_seq_set_data(
+          self.context, buffer.baseAddress, entry.data.count, seq)
+      }
+      guard read > 0 else {
+        self.eraseSequence(seq, in: self.context)
+        completion(-1, "Failed to restore stashed state '\(key)'")
+        return
+      }
+      self.cachedTokensBySeq[seq] = entry.tokens
+      logNative(
+        "restored stashed KV state '\(key)' -> seq \(seq): "
+          + "\(entry.tokens.count) tokens")
+      completion(Int64(entry.tokens.count), nil)
+    }
+  }
+
+  /// Drops the stash entry under `key`. Completion gets the bytes freed
+  /// (`0` when no entry existed).
+  func dropStashedState(
+    key: String, completion: @escaping (Int64, String?) -> Void
+  ) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      let bytes = self.stash.removeValue(forKey: key)?.data.count ?? 0
+      completion(Int64(bytes), nil)
+    }
+  }
+
+  /// Erases one sequence's KV cache and ledger.
+  func clearSequence(
+    _ seq: llama_seq_id, completion: @escaping (String?) -> Void
+  ) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      self.cachedTokensBySeq[seq] = []
+      self.eraseSequence(seq, in: self.context)
+      if seq == 0 { self.draftCacheStale = true }
+      completion(nil)
+    }
+  }
+
+  /// Removes every KV position of `seq` from `target`'s memory. Single-
+  /// sequence contexts keep the historical full-clear (identical effect,
+  /// also resets recurrent state); multi-sequence contexts remove just the
+  /// one sequence, falling back to a full clear (and a full ledger wipe)
+  /// only if the memory backend cannot do partial removal.
+  private func eraseSequence(_ seq: llama_seq_id, in target: OpaquePointer) {
+    let memory = llama_get_memory(target)
+    if llama_n_seq_max(target) == 1 {
+      llama_memory_clear(memory, true)
+    } else if !llama_memory_seq_rm(memory, seq, -1, -1) {
+      logNative("sequence \(seq) removal unsupported; clearing all sequences")
+      llama_memory_clear(memory, true)
+      if target == context { cachedTokensBySeq = [:] }
     }
   }
 
@@ -366,8 +604,13 @@ final class LlamaSession {
       // still be executing ahead of this block, and clearing the flag early
       // would clobber a cancel() aimed at it.
       self.lock.lock()
+      let disposed = self.disposed
       self.cancelled = false
       self.lock.unlock()
+      guard !disposed else {
+        callbacks.onError("Session was disposed")
+        return
+      }
       self.runGeneration(request: request, callbacks: callbacks)
     }
   }
@@ -378,13 +621,15 @@ final class LlamaSession {
     let sampler = makeSampler(request: request)
     defer { llama_sampler_free(sampler) }
 
+    let seq = llama_seq_id(truncatingIfNeeded: request.sequenceId ?? 0)
+
     // Each prompt re-renders the full conversation, so consecutive turns
     // share a long prefix; reuse the part of the KV cache that still matches
-    // instead of re-decoding it. `cachedTokens` is invalidated here and
-    // committed only when a run finishes cleanly, so error paths leave it
-    // empty and the next call falls back to a full clear + decode.
-    let previous = cachedTokens
-    cachedTokens = []
+    // instead of re-decoding it. The sequence's ledger is invalidated here
+    // and committed only when a run finishes cleanly, so error paths leave
+    // it empty and the next call falls back to a full clear + decode.
+    let previous = cachedTokensBySeq[seq] ?? []
+    cachedTokensBySeq[seq] = []
 
     // Ingest the prompt into the context. With images this runs through mtmd,
     // interleaving image embeddings with text; otherwise it is a plain text
@@ -396,7 +641,7 @@ final class LlamaSession {
     let prefillStarted = DispatchTime.now()
     if images.isEmpty {
       promptTokens = tokenize(request.prompt, addBos: true)
-      switch decodeTextPrompt(promptTokens, previous: previous) {
+      switch decodeTextPrompt(promptTokens, previous: previous, seq: seq) {
       case .success(let n): reused = n
       case .failure(let error): callbacks.onError(error.message); return
       }
@@ -409,20 +654,18 @@ final class LlamaSession {
       }
       // Prefix reuse covers text turns only: mtmd evaluates from position 0
       // and image chunks have no token representation to match against, so
-      // start from an empty cache (and `cachedTokens` stays invalidated).
-      llama_memory_clear(llama_get_memory(context), true)
+      // start from an empty sequence (its ledger stays invalidated).
+      eraseSequence(seq, in: context)
       switch evalMultimodalPrompt(
-        mtmd: mtmd, prompt: request.prompt, images: images)
+        mtmd: mtmd, prompt: request.prompt, images: images, seq: seq)
       {
       case .success(let n): nPast = n
       case .failure(let error): callbacks.onError(error.message); return
       }
     }
 
-    let prefillSeconds =
-      Double(
-        DispatchTime.now().uptimeNanoseconds
-          - prefillStarted.uptimeNanoseconds) / 1_000_000_000
+    let prefillMicroseconds = microsecondsSince(prefillStarted)
+    let prefillSeconds = Double(prefillMicroseconds) / 1_000_000
     let prefillDecoded = nPast - reused
     logNative(
       String(
@@ -431,9 +674,11 @@ final class LlamaSession {
         reused, nPast, prefillDecoded, prefillSeconds,
         prefillSeconds > 0 ? Double(prefillDecoded) / prefillSeconds : 0))
 
-    // Speculate only for text generations: mtmd evaluates image embeddings
-    // into the main context alone, so the drafter could never see them.
-    if let draft, draft.maxDraftTokens > 0, images.isEmpty {
+    // Speculate only for sequence-0 text generations: mtmd evaluates image
+    // embeddings into the main context alone, so the drafter could never
+    // see them, and the speculative paths are sequence-0 only (multi-
+    // sequence sessions drop the drafter at load).
+    if let draft, draft.maxDraftTokens > 0, images.isEmpty, seq == 0 {
       if draft.isMtp {
         // An MTP drafter never decodes the prompt: it shares the target's
         // memory via ctx_other and is seeded from the target's hidden states
@@ -453,7 +698,7 @@ final class LlamaSession {
         runSpeculativeMtp(
           request: request, draft: draft, sampler: sampler,
           promptTokens: promptTokens, reusedPromptTokens: reused,
-          callbacks: callbacks)
+          prefillMicroseconds: prefillMicroseconds, callbacks: callbacks)
         return
       }
       // The draft cache mirrors the main one at every commit point (the
@@ -475,11 +720,11 @@ final class LlamaSession {
       runSpeculative(
         request: request, draft: draft, sampler: sampler,
         promptTokens: promptTokens, reusedPromptTokens: reused,
-        callbacks: callbacks)
+        prefillMicroseconds: prefillMicroseconds, callbacks: callbacks)
       return
     }
 
-    let nCtx = Int(llama_n_ctx(context))
+    let nCtx = Int(llama_n_ctx_seq(context))
     var emitter = TokenEmitter(
       stops: request.stopSequences, onToken: callbacks.onToken)
     var generated = 0
@@ -490,40 +735,54 @@ final class LlamaSession {
     // holds). Committed on every clean finish so the next turn can reuse the
     // prefix; image turns are excluded because mtmd positions aren't tokens.
     var decoded = promptTokens
-    func finish() {
+    let started = DispatchTime.now()
+    func finish(_ reason: FinishReason) {
       if images.isEmpty {
-        cachedTokens = decoded
+        cachedTokensBySeq[seq] = decoded
       }
       callbacks.onDone(
         GenerationStats(
-          promptTokenCount: nPast,
-          cachedTokenCount: reused,
-          generatedTokenCount: generated))
+          promptTokenCount: Int64(nPast),
+          cachedTokenCount: Int64(reused),
+          generatedTokenCount: Int64(generated),
+          finishReason: reason,
+          prefillMicroseconds: prefillMicroseconds,
+          decodeMicroseconds: microsecondsSince(started)))
     }
 
-    let started = DispatchTime.now()
+    var endReason = FinishReason.maxTokens
     while generated < request.maxTokens {
       if isCancelled {
-        finish()
+        finish(.cancelled)
         return
       }
       if position >= nCtx {
+        endReason = .contextFull
         break
       }
 
       let newToken = llama_sampler_sample(sampler, context, -1)
       if llama_vocab_is_eog(vocab, newToken) {
+        endReason = .eogToken
         break
       }
 
       if emitter.push(pieceBytes(for: newToken)) {
-        finish()
+        finish(.stopSequence)
         return
       }
+      let tokenPosition = position
       generated += 1
       position += 1
 
-      if !decodeOne(newToken, into: context) {
+      // Sequence 0 keeps llama_batch_get_one's auto-assigned positions
+      // (the historical path); other sequences need explicit positions and
+      // an explicit seq id, which llama_batch_get_one cannot express.
+      let ok =
+        seq == 0
+        ? decodeOne(newToken, into: context)
+        : decodeOneInSequence(newToken, seq: seq, position: tokenPosition)
+      if !ok {
         callbacks.onError("Failed to decode token")
         return
       }
@@ -538,7 +797,7 @@ final class LlamaSession {
       String(
         format: "decode: %d tokens in %.2fs (%.1f tok/s)",
         generated, elapsed, elapsed > 0 ? Double(generated) / elapsed : 0))
-    finish()
+    finish(endReason)
   }
 
   /// Generic draft-and-verify (speculative) decode loop.
@@ -555,7 +814,7 @@ final class LlamaSession {
     request: GenerationRequest, draft: DraftModel,
     sampler: UnsafeMutablePointer<llama_sampler>,
     promptTokens: [llama_token], reusedPromptTokens: Int,
-    callbacks: GenerationCallbacks
+    prefillMicroseconds: Int64, callbacks: GenerationCallbacks
   ) {
     let nCtx = Int(llama_n_ctx(context))
     var emitter = TokenEmitter(
@@ -570,13 +829,21 @@ final class LlamaSession {
     // tokens in the caches beyond the ledger — the next call's unconditional
     // seq_rm in `reuseCachedPrefix` wipes them.
     var decoded = promptTokens
-    func finish() {
+    var draftedTotal = 0
+    var acceptedTotal = 0
+    let started = DispatchTime.now()
+    func finish(_ reason: FinishReason) {
       cachedTokens = decoded
       callbacks.onDone(
         GenerationStats(
-          promptTokenCount: promptTokens.count,
-          cachedTokenCount: reusedPromptTokens,
-          generatedTokenCount: generated))
+          promptTokenCount: Int64(promptTokens.count),
+          cachedTokenCount: Int64(reusedPromptTokens),
+          generatedTokenCount: Int64(generated),
+          finishReason: reason,
+          prefillMicroseconds: prefillMicroseconds,
+          decodeMicroseconds: microsecondsSince(started),
+          draftedTokenCount: Int64(draftedTotal),
+          acceptedTokenCount: Int64(acceptedTotal)))
     }
 
     // The drafter always drafts greedily; the requested temperature applies
@@ -589,25 +856,24 @@ final class LlamaSession {
     var batch = llama_batch_init(Int32(draft.maxDraftTokens + 1), 0, 1)
     defer { llama_batch_free(batch) }
 
-    var draftedTotal = 0
-    var acceptedTotal = 0
-    let started = DispatchTime.now()
-
     var current = llama_sampler_sample(sampler, context, -1)
 
+    var endReason = FinishReason.maxTokens
     while generated < request.maxTokens {
       if isCancelled {
-        finish()
+        finish(.cancelled)
         return
       }
       if position >= nCtx {
+        endReason = .contextFull
         break
       }
       if llama_vocab_is_eog(vocab, current) {
+        endReason = .eogToken
         break
       }
       if emitter.push(pieceBytes(for: current)) {
-        finish()
+        finish(.stopSequence)
         return
       }
       generated += 1
@@ -661,7 +927,7 @@ final class LlamaSession {
         let token = llama_sampler_sample(sampler, context, Int32(index))
         if index < drafted.count && token == drafted[index] {
           if emitter.push(pieceBytes(for: token)) {
-            finish()
+            finish(.stopSequence)
             return
           }
           generated += 1
@@ -698,7 +964,7 @@ final class LlamaSession {
           + "draft acceptance %d/%d",
         generated, elapsed, elapsed > 0 ? Double(generated) / elapsed : 0,
         acceptedTotal, draftedTotal))
-    finish()
+    finish(endReason)
   }
 
   /// MTP (multi-token-prediction) draft-and-verify decode loop, a
@@ -720,7 +986,7 @@ final class LlamaSession {
     request: GenerationRequest, draft: DraftModel,
     sampler: UnsafeMutablePointer<llama_sampler>,
     promptTokens: [llama_token], reusedPromptTokens: Int,
-    callbacks: GenerationCallbacks
+    prefillMicroseconds: Int64, callbacks: GenerationCallbacks
   ) {
     let nCtx = Int(llama_n_ctx(context))
     var emitter = TokenEmitter(
@@ -732,13 +998,21 @@ final class LlamaSession {
     // point; same stray-token caveat as `runSpeculative` applies to early
     // returns mid acceptance-walk.
     var decoded = promptTokens
-    func finish() {
+    var draftedTotal = 0
+    var acceptedTotal = 0
+    let started = DispatchTime.now()
+    func finish(_ reason: FinishReason) {
       cachedTokens = decoded
       callbacks.onDone(
         GenerationStats(
-          promptTokenCount: promptTokens.count,
-          cachedTokenCount: reusedPromptTokens,
-          generatedTokenCount: generated))
+          promptTokenCount: Int64(promptTokens.count),
+          cachedTokenCount: Int64(reusedPromptTokens),
+          generatedTokenCount: Int64(generated),
+          finishReason: reason,
+          prefillMicroseconds: prefillMicroseconds,
+          decodeMicroseconds: microsecondsSince(started),
+          draftedTokenCount: Int64(draftedTotal),
+          acceptedTokenCount: Int64(acceptedTotal)))
     }
 
     let nEmbd = draft.nEmbd
@@ -794,25 +1068,24 @@ final class LlamaSession {
       return llama_decode(draft.context, draftBatch) == 0
     }
 
-    var draftedTotal = 0
-    var acceptedTotal = 0
-    let started = DispatchTime.now()
-
     var current = llama_sampler_sample(sampler, context, -1)
 
+    var endReason = FinishReason.maxTokens
     while generated < request.maxTokens {
       if isCancelled {
-        finish()
+        finish(.cancelled)
         return
       }
       if position >= nCtx {
+        endReason = .contextFull
         break
       }
       if llama_vocab_is_eog(vocab, current) {
+        endReason = .eogToken
         break
       }
       if emitter.push(pieceBytes(for: current)) {
-        finish()
+        finish(.stopSequence)
         return
       }
       generated += 1
@@ -873,7 +1146,7 @@ final class LlamaSession {
         let token = llama_sampler_sample(sampler, context, Int32(index))
         if index < drafted.count && token == drafted[index] {
           if emitter.push(pieceBytes(for: token)) {
-            finish()
+            finish(.stopSequence)
             return
           }
           generated += 1
@@ -915,9 +1188,14 @@ final class LlamaSession {
         emitter.finish()
         callbacks.onDone(
           GenerationStats(
-            promptTokenCount: promptTokens.count,
-            cachedTokenCount: reusedPromptTokens,
-            generatedTokenCount: generated))
+            promptTokenCount: Int64(promptTokens.count),
+            cachedTokenCount: Int64(reusedPromptTokens),
+            generatedTokenCount: Int64(generated),
+            finishReason: .aborted,
+            prefillMicroseconds: prefillMicroseconds,
+            decodeMicroseconds: microsecondsSince(started),
+            draftedTokenCount: Int64(draftedTotal),
+            acceptedTokenCount: Int64(acceptedTotal)))
         return
       }
       decoded.append(current)
@@ -939,18 +1217,28 @@ final class LlamaSession {
           + "draft acceptance %d/%d",
         generated, elapsed, elapsed > 0 ? Double(generated) / elapsed : 0,
         acceptedTotal, draftedTotal))
-    finish()
+    finish(endReason)
   }
 
   /// Frees the underlying context and model. Not reusable afterwards.
+  ///
+  /// Any in-flight generation is cancelled first (it observes the flag
+  /// within one decode step) and the free itself runs asynchronously on the
+  /// session queue, so the caller — the platform thread — never blocks
+  /// behind a running generation. The block holds `self` strongly, keeping
+  /// the session alive until its pointers are freed.
   func dispose() {
-    queue.sync {
-      if let mtmd {
+    lock.lock()
+    disposed = true
+    cancelled = true
+    lock.unlock()
+    queue.async {
+      if let mtmd = self.mtmd {
         mtmd_free(mtmd)
       }
-      draft?.dispose()
-      llama_free(context)
-      llama_model_free(model)
+      self.draft?.dispose()
+      llama_free(self.context)
+      llama_model_free(self.model)
     }
   }
 
@@ -961,7 +1249,7 @@ final class LlamaSession {
   /// held after the last generation). Returns the number of reused tokens;
   /// the position to continue sampling from is always `tokens.count`.
   private func decodeTextPrompt(
-    _ tokens: [llama_token], previous: [llama_token]
+    _ tokens: [llama_token], previous: [llama_token], seq: llama_seq_id
   ) -> Result<Int, GenerationError> {
     if tokens.isEmpty {
       return .failure(GenerationError("Prompt tokenized to zero tokens"))
@@ -971,7 +1259,7 @@ final class LlamaSession {
     // token). Without this guard an over-long prompt reaches llama_decode and
     // trips `GGML_ASSERT(n_tokens_all <= n_batch)`, which calls ggml_abort and
     // kills the whole process — a hard crash, not a recoverable error.
-    let nCtx = Int(llama_n_ctx(context))
+    let nCtx = Int(llama_n_ctx_seq(context))
     if tokens.count >= nCtx {
       return .failure(GenerationError(
         "Prompt is \(tokens.count) tokens but the context window is \(nCtx). "
@@ -979,8 +1267,13 @@ final class LlamaSession {
     }
 
     let reused = reuseCachedPrefix(
-      tokens, previous: previous, in: context, nSwa: nSwa)
-    return decodeChunked(Array(tokens[reused...]), into: context)
+      tokens, previous: previous, in: context, nSwa: nSwa, seq: seq)
+    let suffix = Array(tokens[reused...])
+    let decoded =
+      seq == 0
+      ? decodeChunked(suffix, into: context)
+      : decodeChunkedInSequence(suffix, seq: seq, startPosition: reused)
+    return decoded
       ? .success(reused)
       : .failure(GenerationError("Failed to decode prompt"))
   }
@@ -994,7 +1287,7 @@ final class LlamaSession {
   /// even when the prompts are identical (regeneration).
   private func reuseCachedPrefix(
     _ tokens: [llama_token], previous: [llama_token],
-    in target: OpaquePointer, nSwa: Int32
+    in target: OpaquePointer, nSwa: Int32, seq: llama_seq_id = 0
   ) -> Int {
     let memory = llama_get_memory(target)
     var matched = 0
@@ -1004,7 +1297,7 @@ final class LlamaSession {
     }
     matched = min(matched, tokens.count - 1)
     if matched <= 0 {
-      llama_memory_clear(memory, true)
+      eraseSequence(seq, in: target)
       return 0
     }
 
@@ -1013,19 +1306,19 @@ final class LlamaSession {
     // would attend to missing keys and corrupt output. Mirrors llama-server's
     // pos_min check.
     if nSwa > 0,
-      llama_memory_seq_pos_min(memory, 0) > max(0, Int32(matched) - nSwa)
+      llama_memory_seq_pos_min(memory, seq) > max(0, Int32(matched) - nSwa)
     {
       logNative("prefix reuse skipped: SWA cache pruned past the rewind point")
-      llama_memory_clear(memory, true)
+      eraseSequence(seq, in: target)
       return 0
     }
 
     // Trim unconditionally — even when `matched == previous.count` the cache
     // can hold stray tokens past the ledger (a stop that fired mid
     // acceptance-walk skips that step's rollback trim).
-    guard llama_memory_seq_rm(memory, 0, llama_pos(matched), -1) else {
+    guard llama_memory_seq_rm(memory, seq, llama_pos(matched), -1) else {
       logNative("prefix reuse skipped: partial KV-cache removal unsupported")
-      llama_memory_clear(memory, true)
+      eraseSequence(seq, in: target)
       return 0
     }
     return matched
@@ -1066,6 +1359,53 @@ final class LlamaSession {
     }
   }
 
+  /// Feeds [tokens] into the main context's sequence [seq] at explicit
+  /// positions starting at [startPosition], chunked to n_batch.
+  ///
+  /// `llama_batch_get_one` cannot express a sequence id (it defaults to
+  /// sequence 0 with auto-assigned positions), so non-zero sequences build
+  /// explicit batches. Mirroring get_one, logits are requested only for the
+  /// last token of each chunk, respecting the load-time n_outputs_max cap.
+  private func decodeChunkedInSequence(
+    _ tokens: [llama_token], seq: llama_seq_id, startPosition: Int
+  ) -> Bool {
+    guard !tokens.isEmpty else { return true }
+    let nBatch = max(Int(llama_n_batch(context)), 1)
+    var batch = llama_batch_init(Int32(min(nBatch, tokens.count)), 0, 1)
+    defer { llama_batch_free(batch) }
+    var offset = 0
+    while offset < tokens.count {
+      let chunk = min(nBatch, tokens.count - offset)
+      batch.n_tokens = Int32(chunk)
+      for index in 0..<chunk {
+        batch.token[index] = tokens[offset + index]
+        batch.pos[index] = llama_pos(startPosition + offset + index)
+        batch.n_seq_id[index] = 1
+        batch.seq_id[index]![0] = seq
+        batch.logits[index] = index == chunk - 1 ? 1 : 0
+      }
+      if llama_decode(context, batch) != 0 { return false }
+      offset += chunk
+    }
+    return true
+  }
+
+  /// Decodes a single token into the main context's sequence [seq] at the
+  /// explicit [position], computing logits for it.
+  private func decodeOneInSequence(
+    _ token: llama_token, seq: llama_seq_id, position: Int
+  ) -> Bool {
+    var batch = llama_batch_init(1, 0, 1)
+    defer { llama_batch_free(batch) }
+    batch.n_tokens = 1
+    batch.token[0] = token
+    batch.pos[0] = llama_pos(position)
+    batch.n_seq_id[0] = 1
+    batch.seq_id[0]![0] = seq
+    batch.logits[0] = 1
+    return llama_decode(context, batch) == 0
+  }
+
   /// Fills a reusable `llama_batch_init` batch with [tokens] at explicit
   /// sequential positions starting at [startPosition], requesting logits at
   /// every index (unlike `llama_batch_get_one`, which only computes them for
@@ -1088,7 +1428,8 @@ final class LlamaSession {
   /// images through mtmd, evaluating the interleaved text/image chunks into the
   /// context. Returns the new position to continue sampling from.
   private func evalMultimodalPrompt(
-    mtmd: OpaquePointer, prompt: String, images: [FlutterStandardTypedData]
+    mtmd: OpaquePointer, prompt: String, images: [FlutterStandardTypedData],
+    seq: llama_seq_id = 0
   ) -> Result<Int, GenerationError> {
     var bitmaps: [OpaquePointer?] = []
     defer {
@@ -1134,6 +1475,11 @@ final class LlamaSession {
     let tokenizeStatus = prompt.withCString { cPrompt -> Int32 in
       var text = mtmd_input_text()
       text.text = cPrompt
+      // Since llama.cpp b100xx the tokenizer reads exactly `text_len` bytes
+      // (the field was added to mtmd_input_text); leaving it at the struct's
+      // zero-init makes mtmd see an empty prompt and fail every image turn
+      // with "media markers (0) != bitmaps (N)" surfaced as status 2.
+      text.text_len = strlen(cPrompt)
       text.add_special = true
       text.parse_special = true
       return bitmaps.withUnsafeMutableBufferPointer { buffer -> Int32 in
@@ -1152,7 +1498,7 @@ final class LlamaSession {
     let evalStatus = mtmd_helper_eval_chunks(
       mtmd, context, chunks,
       0,  // n_past
-      0,  // seq_id
+      seq,
       Int32(llama_n_batch(context)),
       true,  // logits_last: compute logits for the final token so we can sample
       &newPosition)
