@@ -24,7 +24,7 @@ import 'package:agents_router/agents_router.dart';
 import 'package:extensions/ai.dart';
 import 'package:extensions/logging.dart';
 import 'package:flutter/material.dart';
-import 'package:local_llama/local_llama.dart';
+import 'package:llama_flutter/llama_flutter.dart';
 
 const _definedModelPath = String.fromEnvironment('MODEL_PATH');
 const _definedAssetsDir = String.fromEnvironment('ASSETS_DIR');

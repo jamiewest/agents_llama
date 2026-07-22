@@ -17,8 +17,8 @@ dependencies:
       ref: 0ca5dd079e42294687c23003a4795d365ca79ea7
       path: packages/agents
   extensions: ^0.5.0
-  local_llama:
-    path: ../local_llama
+  llama_flutter:
+    path: ../llama_flutter
 
 dev_dependencies:
   flutter_lints: ^6.0.0

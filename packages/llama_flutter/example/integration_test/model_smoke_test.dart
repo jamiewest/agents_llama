@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:llama_flutter/llama_flutter.dart';
+import 'package:llama_flutter/bridge.dart';
 
 /// End-to-end smoke test against the vendored llama.xcframework: loads a real
 /// GGUF model and streams a short generation, exercising model load, the

@@ -5,11 +5,12 @@ Local GGUF inference for the Dart
 
 This workspace keeps the web and VM implementations cohesive:
 
-- `packages/local_llama` provides the `ChatClient` adapter, chat formats,
-  model abstractions, wllama web runtime, bundled WASM, and memory-aware
-  orchestration of multiple agents over one loaded local model (KV
-  residency tiers, memory budgeting — see the package's `SPEC.md`).
-- `packages/llama_flutter` provides the iOS/macOS llama.cpp bridge.
+- `packages/llama_flutter` is the local-inference package: the iOS/macOS
+  llama.cpp bridge (`package:llama_flutter/bridge.dart`), the neutral
+  `ChatClient` adapter with chat formats, model abstractions, the wllama
+  web runtime with bundled WASM, and memory-aware orchestration of
+  multiple agents over one loaded local model (KV residency tiers, memory
+  budgeting — see the package's `SPEC.md`).
 - `packages/agents_router` provides the higher-level orchestration layer:
   backend-independent agent specs routed across local llama.cpp, remote
   OpenAI-compatible/Gemini APIs, and A2A peers by capability set, token
@@ -49,9 +50,8 @@ name, which `LlamaChatClient.formatResolver` can apply per request.
 
 ```sh
 flutter pub get
-flutter analyze packages/local_llama
-flutter test packages/local_llama
 flutter analyze packages/llama_flutter
+flutter test packages/llama_flutter
 ```
 
 For sibling development, copy `pubspec_overrides.yaml.example` to

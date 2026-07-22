@@ -1,7 +1,7 @@
 # agents_devui_example
 
 Agents DevUI over an `AgentsRouter` that mixes a local Gemma model
-(via `local_llama`) with an optional OpenAI-compatible API backend.
+(via `llama_flutter`) with an optional OpenAI-compatible API backend.
 
 ## Running with real local inference
 
@@ -36,4 +36,4 @@ demoing availability fallback.
 
 The macOS runner is **unsandboxed** (see `macos/Runner/*.entitlements`) so
 it can read model files from anywhere on disk, matching the
-`local_llama` example.
+`llama_flutter` example.

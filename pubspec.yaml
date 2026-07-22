@@ -8,4 +8,3 @@ workspace:
   - packages/agents_devui
   - packages/agents_router
   - packages/llama_flutter
-  - packages/local_llama

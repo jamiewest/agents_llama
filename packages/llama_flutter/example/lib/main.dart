@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:llama_flutter/llama_flutter.dart';
+import 'package:llama_flutter/bridge.dart';
 
 /// Minimal smoke-test app: instantiating [LlamaFlutter] registers the plugin
 /// and forces the final app link to resolve every llama.cpp symbol the plugin

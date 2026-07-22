@@ -352,19 +352,12 @@ packages:
     source: hosted
     version: "6.1.0"
   llama_flutter:
-    dependency: transitive
+    dependency: "direct main"
     description:
       path: "../../llama_flutter"
       relative: true
     source: path
     version: "0.1.0"
-  local_llama:
-    dependency: "direct main"
-    description:
-      path: "../../local_llama"
-      relative: true
-    source: path
-    version: "0.0.1"
   logging:
     dependency: transitive
     description:

@@ -1,30 +1,39 @@
 # local_agents workspace
 
-Dart/Flutter workspace bridging llama.cpp to two surfaces:
+Dart/Flutter workspace bridging llama.cpp to the agents framework:
 
-- `packages/local_llama` — cross-platform Dart layer (`LlamaRuntime` /
-  `LlamaSession` abstraction). On web it drives the page-provided
-  `@wllama/wllama` JS and ships the matching `wllama.wasm` as a Flutter
-  asset. Also contains the orchestration layer (`lib/src/orchestration/`):
-  memory-aware orchestration of Agents Framework agents over one loaded
-  model. `registerAgent(AgentProfile)` builds a real `AIAgent`
-  (`ChatClientAgent` with the profile's name/instructions/tools) per
-  handle; registry API: `agents`, `agent(id)`, `unregisterAgent(id)`
-  (cleans sequence/stash/snapshot). Residency tiers: multi-sequence
-  (`sequenceSlots: N`, one llama.cpp KV sequence per agent — free
-  switches; disables the drafter), engine-side in-memory stash
-  (`stashState`/`restoreStashedState`, RAM-to-RAM swaps), disk snapshots
-  (persistence points only), re-prefill (web). Plus GGUF-header memory
-  estimation and dynamic context sizing with a pure planner (hysteresis +
-  cooldown + pressure fast-path). Design/spec in the package's `SPEC.md`
-  and `doc/orchestration.md`; the example app (`example/`, resolves
-  standalone) demos two agents sharing one Gemma model, with real-model
-  smoke tests for both residency modes in `example/integration_test/`.
-- `packages/llama_flutter` — iOS/macOS plugin wrapping a vendored
-  `llama.xcframework` through a Pigeon bridge (`pigeons/messages.dart`;
-  regenerate with `dart run pigeon --input pigeons/messages.dart`).
+- `packages/llama_flutter` — the whole local-inference stack in one
+  package, layered as two entrypoints:
+  - `package:llama_flutter/bridge.dart` — low-level iOS/macOS plugin
+    wrapping a vendored `llama.xcframework` through a Pigeon bridge
+    (`pigeons/messages.dart`; regenerate with
+    `dart run pigeon --input pigeons/messages.dart`). Kept as a separate
+    entrypoint because the bridge and the neutral layer both define a
+    `LlamaSession` type.
+  - `package:llama_flutter/llama_flutter.dart` — cross-platform neutral
+    layer (`LlamaRuntime` / `LlamaSession` abstraction, `ChatClient`
+    adapter, chat formats, GGUF reader, model downloader). On web it
+    drives the page-provided `@wllama/wllama` JS and ships the matching
+    `wllama.wasm` as a Flutter asset. Also contains the orchestration
+    layer (`lib/src/orchestration/`): memory-aware orchestration of
+    Agents Framework agents over one loaded model.
+    `registerAgent(AgentProfile)` builds a real `AIAgent`
+    (`ChatClientAgent` with the profile's name/instructions/tools) per
+    handle; registry API: `agents`, `agent(id)`, `unregisterAgent(id)`
+    (cleans sequence/stash/snapshot). Residency tiers: multi-sequence
+    (`sequenceSlots: N`, one llama.cpp KV sequence per agent — free
+    switches; disables the drafter), engine-side in-memory stash
+    (`stashState`/`restoreStashedState`, RAM-to-RAM swaps), disk
+    snapshots (persistence points only), re-prefill (web). Plus
+    GGUF-header memory estimation and dynamic context sizing with a pure
+    planner (hysteresis + cooldown + pressure fast-path). Design/spec in
+    the package's `SPEC.md` and `doc/orchestration.md`.
+  Examples: `example/` is the minimal macOS link/smoke app CI builds;
+  `example_orchestrator/` demos two agents sharing one Gemma model, with
+  real-model smoke tests for both residency modes in its
+  `integration_test/`. Both resolve standalone, outside the workspace.
 - `packages/agents_router` — higher-level orchestration above
-  `local_llama`'s orchestrator: backend-independent `RoutedAgentSpec`s placed onto
+  `llama_flutter`'s orchestrator: backend-independent `RoutedAgentSpec`s placed onto
   `AgentBackend`s (`LlamaBackend` over an orchestrator, `ApiBackend` over
   any `ChatClient` like `OpenAIChatClient`/`GeminiChatClient`,
   `A2ABackend` over `A2AClient`→`A2AAgent`). The default `RoutingPolicy`
@@ -98,7 +107,7 @@ llama.cpp build in the wasm, independent of the native xcframework pin.
 
 - `test` (ubuntu): staging-ABI check, wasm-sha-vs-manifest check, analyze +
   test both packages, chrome smoke test (asset path), Pigeon drift check.
-  Byte-level wasm sanity lives in `packages/local_llama/test/wasm_asset_test.dart`
+  Byte-level wasm sanity lives in `packages/llama_flutter/test/wasm_asset_test.dart`
   (VM — `flutter test --platform chrome` cannot load assets).
 - `build-macos` (macos): fetch pinned framework, `flutter build macos --debug`
   of `packages/llama_flutter/example` (kept out of the pub workspace, as is

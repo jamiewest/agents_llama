@@ -1,14 +1,28 @@
 # llama_flutter
 
-On-device LLM inference for **iOS** and **macOS**, backed by
-[llama.cpp](https://github.com/ggml-org/llama.cpp).
+On-device LLM inference for Flutter, backed by
+[llama.cpp](https://github.com/ggml-org/llama.cpp) — local GGUF
+`ChatClient` implementations for the
+[`agents`](https://github.com/jamiewest/agents) framework, plus
+memory-aware multi-agent orchestration over one loaded model.
 
-- **Native bridge:** [Pigeon](https://pub.dev/packages/pigeon) — a typed
-  `@HostApi` for control and an `@EventChannelApi` token stream.
-- **Threading:** all native calls run from a dedicated Dart **worker isolate**
-  (bound with `BackgroundIsolateBinaryMessenger`), so model loading and
-  streaming never block the UI.
-- **Backend:** a vendored `llama.xcframework` (Metal-enabled).
+Two entrypoints:
+
+- `package:llama_flutter/llama_flutter.dart` — the cross-platform API most
+  consumers want: neutral `LlamaRuntime`/`LlamaSession` abstraction,
+  `ChatClient` adapter, chat formats, GGUF metadata reader, model
+  downloader, and the orchestration layer (see `SPEC.md` and
+  `doc/orchestration.md`). Native platforms run through the plugin bridge
+  below; web runs through `@wllama/wllama` with the matching `wllama.wasm`
+  shipped as a Flutter asset.
+- `package:llama_flutter/bridge.dart` — the low-level iOS/macOS plugin
+  bridge (kept separate because both layers define a `LlamaSession`):
+  - **Native bridge:** [Pigeon](https://pub.dev/packages/pigeon) — a typed
+    `@HostApi` for control and an `@EventChannelApi` token stream.
+  - **Threading:** all native calls run from a dedicated Dart **worker
+    isolate** (bound with `BackgroundIsolateBinaryMessenger`), so model
+    loading and streaming never block the UI.
+  - **Backend:** a vendored `llama.xcframework` (Metal-enabled).
 
 ## Setup: the vendored xcframework
 
